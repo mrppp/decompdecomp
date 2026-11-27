@@ -35,6 +35,19 @@ def member_room(net, stores, tmp_path):
     return room, token, child
 
 
+def test_member_workers_with_the_same_24_char_prefix_keep_separate_identities(scoped, tmp_path):
+    net, stores = scoped
+    room, token, _ = member_room(net, stores, tmp_path)
+    member = room.member(request(token))
+    workers = ['opencode-hy4-flash-free-1', 'opencode-hy4-flash-free-2', 'opencode-hy4-flash-free-6']
+    agents = [room.agent_for(member, worker) for worker in workers]
+    assert len({agent.id for agent in agents}) == len(workers)
+    assert [agent.name.split('.', 1)[1] for agent in agents] == workers
+    room._members = (0.0, [])
+    listed = next(m for m in room.members() if m['name'] == 'sam')['agents']
+    assert set(workers) <= set(listed)
+
+
 def test_membership_identities_are_shared_but_events_and_claim_cleanup_are_project_local(scoped, tmp_path):
     net, stores = scoped
     room, token, child = member_room(net, stores, tmp_path)

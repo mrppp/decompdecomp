@@ -320,7 +320,9 @@ class Room:
     def agent_for(self, member: Agent, label: str) -> Agent:
         """The host-side identity of one of a member's agents, e.g. alex.claude-1."""
         self._drain_membership()
-        label = re.sub(r"[^A-Za-z0-9_-]", "", str(label or "agent"))[:24] or "agent"
+        # Keep the worker's own label intact. Cutting it to 24 chars folded distinct
+        # helpers (e.g. opencode-hy4-flash-free-1..6) into one room identity.
+        label = re.sub(r"[^A-Za-z0-9_-]", "", str(label or "agent"))[:48] or "agent"
         name = f"{member.name}.{label}"
         row = self.net.store.one("SELECT id, owner, origin FROM agents WHERE name=?", name)
         if row is not None and (row["owner"] != member.name or row["origin"] != self.origin):
