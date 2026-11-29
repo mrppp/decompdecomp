@@ -198,7 +198,9 @@ class EditMixin:
         try:
             selected_store = self.project_store(proj["id"])
             rows = selected_store.all(
-                "SELECT name,rom_offset,size,vram,target FROM functions WHERE project_id=? AND rom_offset IS NOT NULL", proj["id"])
+                "SELECT name,rom_offset,size,vram,target,status FROM functions WHERE project_id=? AND rom_offset IS NOT NULL", proj["id"])
+            # Claims, matches and SDK classification can change status while
+            # the scan runs. They do not change code or its split mapping.
             original_entries = sorted((r['name'], r['rom_offset'], r['size'], r['vram'], r['target']) for r in rows)
             original_symbols = sorted(tuple(row) for row in selected_store.all(
                 'SELECT name,address,size,kind FROM symbols WHERE project_id=?', proj['id']))
@@ -215,6 +217,9 @@ class EditMixin:
             if any(row['rom_offset'] + row['size'] > native_end for row in split_rows):
                 raise NetworkError('A function crosses into an analysis-only bank. Review its mapping before searching.')
             scan_image = image[:native_end]
+            from ..code_audit_reviews import execution_candidates
+
+            executed = console.executable_audit_bodies(scan_image, execution_candidates(self, proj['id']))
             checkpoint_name = f'missed-functions-checkpoint:{proj["id"]}'
             checkpoint = {'finished': False}
 
@@ -263,9 +268,11 @@ class EditMixin:
                     raise ValueError(str(error)) from error
                 return staged, lines, [dict(row) for row in split_rows]
 
+            kwargs = {'prepare_split': prepare_split, 'checkpoint': checkpoint, 'expected_config': before}
+            if executed:
+                kwargs['executed_bodies'] = executed
             found = console.missed_functions(config, scan_image, log,
-                [(r["rom_offset"], r["rom_offset"] + r["size"], r["vram"]) for r in split_rows],
-                prepare_split=prepare_split, checkpoint=checkpoint, expected_config=before)
+                [(r["rom_offset"], r["rom_offset"] + r["size"], r["vram"]) for r in split_rows], **kwargs)
             applied = config.read_text(encoding='utf-8')
         except Exception:
             restore()
@@ -304,6 +311,25 @@ class EditMixin:
                         or cfg.get('donor_overlays') != original_cfg.get('donor_overlays')
                         or current_symbols != original_symbols):
                     raise NetworkError('The project code or mappings changed during the search. Retry with the current project.')
+                if executed and console.executable_audit_bodies(
+                        scan_image, execution_candidates(self, proj['id'])) != executed:
+                    raise NetworkError('The code-audit evidence changed during the search. Retry with the current review.')
+                # A verified runtime bank can replace an unowned data tail at a different address. The staged
+                # split shortened its original parent; keeping the old catalog range would make both mappings
+                # claim those ROM bytes. Preserve all other catalog segments, including analysis-only banks.
+                for old in list(cfg.get('segments', [])):
+                    moved = [(lo, hi) for lo, hi, vram in fresh
+                             if old['rom_start'] <= lo < hi <= old['rom_end']
+                             and old['vram'] + lo - old['rom_start'] != vram]
+                    if not moved:
+                        continue
+                    replacements = [s for s in mappings if s.rom_start == old['rom_start'] and s.vram == old['vram']
+                                    and s.rom_end <= min(lo for lo, _ in moved)]
+                    if len(replacements) != 1 or any(row[1] is not None and isinstance(row[2], int)
+                                                     and row[1] + row[2] > replacements[0].rom_end
+                                                     and row[1] < old['rom_end'] for row in current_entries):
+                        raise NetworkError('The original data mapping could not be shortened safely. Review the bank before adding code.')
+                    cfg['segments'][cfg['segments'].index(old)] = vars(replacements[0])
                 for lo, hi, vram in fresh:
                     check_cancel()
                     name = f"func_{vram:08X}"

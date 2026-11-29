@@ -891,7 +891,7 @@ function renderAutopilot(ov) {
     updateElapsed();
     const elapsedTimer = setInterval(updateElapsed, 1000);
     try {
-      const {job} = existingJob ? {job:existingJob} : await api('/api/cross-game/run', {method:'POST', body:{slug}});
+      const {job} = existingJob ? {job:existingJob} : await api('/api/cross-game/run', {method:'POST', body:{slug, workers:crossGameSettings.workers, maximum_throughput:crossGameSettings.maximum, compile_slots:crossGameSettings.compileSlots}});
       stop.disabled = false; stop.textContent = 'Stop'; run.textContent = 'Searching…';
       log._state = 'Searching other games';
       if (S.slug === slug) { $('crossGameState').textContent = log._state; $('crossGamePhaseStatus').textContent = 'Waiting for the search worker to report its current step…'; }
@@ -923,7 +923,10 @@ function renderAutopilot(ov) {
     }
     finally { clearInterval(elapsedTimer); if (S.slug === slug) $('crossGameActivity').hidden = true; finish(); stop.hidden = true; stop.textContent = 'Stop'; run._working = false; run.hidden = false; run.textContent = 'Start search'; }
   };
-  run.onclick = () => startCrossGame();
+  run.onclick = () => { if (!run._working) openCrossGameOptions(false, () => startCrossGame()); };
+  $("crossGameOptions").onclick = () => openCrossGameOptions(!!run._working);
+  renderCrossGameOptionsSummary();
+  renderAllGamesSweep();
   if(ov.twins?.state==='running' && ov.twins.cross_job && !run._working)startCrossGame(ov.twins.cross_job);
   if(S.dialogKind==='cross-game-results' && $('dialogBody').dataset.crossSlug!==ov.slug)closeDialog();
   const cross = ov.cross_game || { counts: {}, recent: [] };
@@ -1026,6 +1029,86 @@ function renderAutopilot(ov) {
 }
 
 let crossGameDrawerResults = null;
+
+/* "Match identical code in all games" (library_sweep.py): one job for the whole home, so it is followed whichever
+   project is open. Starting it while one runs (after the window reopened) follows the running one instead of starting
+   another. It uses the search options' CPU settings. */
+const allGamesSweep = {following: false};
+function renderAllGamesSweep() {
+  const run = $("allGamesSweepRun"), stop = $("allGamesSweepStop");
+  if (!run) return;
+  run.onclick = () => { if (!allGamesSweep.following) followAllGamesSweep(null); };
+  run.hidden = allGamesSweep.following; stop.hidden = !allGamesSweep.following;
+}
+async function followAllGamesSweep(existing) {
+  const run = $("allGamesSweepRun"), stop = $("allGamesSweepStop"), log = $("allGamesSweepLog"), status = $("allGamesSweepStatus");
+  allGamesSweep.following = true;
+  run.hidden = true; stop.hidden = false; stop.disabled = true; stop.textContent = 'Starting…';
+  $("allGamesSweepWork").hidden = false;
+  status.textContent = 'Finding identical code in your games…';
+  showJobError(log, '');
+  const startedAt = Date.now();
+  try {
+    const job = existing || (await api('/api/library-sweep', {method: 'POST', body: {workers: crossGameSettings.workers, maximum_throughput: crossGameSettings.maximum, compile_slots: crossGameSettings.compileSlots}})).job;
+    stop.disabled = false; stop.textContent = 'Stop';
+    stop.onclick = async () => {
+      stop.disabled = true; stop.textContent = 'Stopping…';
+      try { await api('/api/job/cancel', {method: 'POST', body: {id: job}}); }
+      catch (error) { stop.disabled = false; stop.textContent = 'Stop'; showJobError(log, error.message); }
+    };
+    const result = await followJob(job, log, (_lines, snapshot) => {
+      const p = snapshot.progress || {}, elapsed = Math.max(0, Math.floor((Date.now() - startedAt) / 1000));
+      const counted = Number(p.total) > 0 && p.done != null;
+      status.textContent = `${p.phase || 'Working'}${counted ? ` · ${Number(p.done).toLocaleString()} / ${Number(p.total).toLocaleString()}` : ''}${p.game ? ` · ${p.game}` : ''}`
+        + ` · ${(p.confirmed || 0).toLocaleString()} verified · ${(p.attempts || 0).toLocaleString()} compiled · ${(p.cached_skips || 0).toLocaleString()} already tried`
+        + ` · ${Math.floor(elapsed / 60)}m ${elapsed % 60}s`;
+    });
+    const games = (result.games || []).slice(0, 5).map(g => `${g.name} ${g.matched}`).join(', ');
+    status.textContent = `${result.matched.toLocaleString()} verified ${result.matched === 1 ? 'match' : 'matches'} in ${(result.games || []).length} games${games ? ` (${games}${result.games.length > 5 ? ', …' : ''})` : ''} · ${result.tried.toLocaleString()} compiled · ${result.skipped.toLocaleString()} already tried · ${result.functions.toLocaleString()} functions with identical code elsewhere.`;
+    toast(`${result.matched} matches from identical code in your other games.`, 'match');
+    if (S.slug) { await poll(false); refreshMap(); }
+  } catch (error) {
+    status.textContent = /stopp|cancel/i.test(error.message) ? 'Stopped. Verified matches are saved.' : 'The search could not finish.';
+    showJobError(log, error.message);
+  } finally {
+    allGamesSweep.following = false;
+    run.hidden = false; stop.hidden = true; stop.textContent = 'Stop';
+  }
+}
+// CPU settings for the next search of other games. Kept for the session; a running search keeps the ones it started with.
+const crossGameSettings = {workers: 0, maximum: false, compileSlots: 0};
+function renderCrossGameOptionsSummary() {
+  const s = crossGameSettings, parts = [];
+  if (s.workers) parts.push(`${s.workers} workers`);
+  if (s.compileSlots) parts.push(`${s.compileSlots} compiles`);
+  if (s.maximum) parts.push("maximum CPU");
+  const label = parts.join(" · ") || "Automatic CPU";
+  $("crossGameOptionsSummary").textContent = label.charAt(0).toUpperCase() + label.slice(1);
+}
+// start: opened from Start search, so its button starts the search (as the deep permuter's options do).
+function openCrossGameOptions(running, start = null) {
+  const cores = navigator.hardwareConcurrency || 0;
+  dialog("Matches from other games: search options", `<p class="small muted" id="crossGameOptionsHelp">${running ? "These settings are in use. Stop the search to change them." : "Changes apply when you start the next search."}</p><fieldset class="local-search-options" id="crossGameSettings"${running ? " disabled" : ""}><legend class="sr-only">Search options</legend><h3>CPU use</h3><label class="deep-sweep-repeat"><input id="crossGameMaximum" type="checkbox"><span>Maximum throughput<small>Use about one and a half search workers per CPU core${cores ? ` (${cores} detected)` : ""}, each with about four compiles in flight per core's share, at normal priority instead of background.</small></span></label><div class="local-search-option-pair"><label class="field"><span>Parallel search workers (1–256)</span><input id="crossGameWorkers" type="number" min="1" max="256" step="1" placeholder="auto"><small>How many functions are checked against other games at once. Blank: automatic, or the maximum-throughput count.</small></label><label class="field"><span>Concurrent compiles (1–256)</span><input id="crossGameCompileSlots" type="number" min="1" max="256" step="1" placeholder="auto"><small>Shared across all search workers, at least two each. Blank: two per worker, or four per core with maximum throughput.</small></label></div><p class="small muted">Every stage (same code, same name, similar code) checks this many functions at once; trials on one function stay in order.</p></fieldset><div class="row"><button type="button" class="primary" id="crossGameOptionsDone">${start && !running ? "Start search" : "Done"}</button></div>`, "cross-game-options");
+  $("crossGameMaximum").checked = crossGameSettings.maximum;
+  $("crossGameWorkers").value = crossGameSettings.workers || "";
+  $("crossGameCompileSlots").value = crossGameSettings.compileSlots || "";
+  const number = id => Math.max(0, Math.min(256, Math.trunc(Number($(id).value)) || 0));
+  const read = () => {
+    crossGameSettings.workers = number("crossGameWorkers");
+    crossGameSettings.compileSlots = number("crossGameCompileSlots");
+    crossGameSettings.maximum = $("crossGameMaximum").checked;
+    renderCrossGameOptionsSummary();
+  };
+  $("crossGameSettings").oninput = read;
+  $("crossGameSettings").onchange = read;
+  $("crossGameOptionsDone").onclick = () => {
+    if (running) return closeDialog();
+    if (![...$("crossGameSettings").querySelectorAll("input")].every(input => input.reportValidity())) return;
+    read(); closeDialog();
+    if (start) start();
+  };
+  (running ? $("crossGameOptionsDone") : $("crossGameMaximum")).focus();
+}
 async function openCrossGameResults(ov, filter='matches') {
   const slug=ov.slug;
   crossGameDrawerResults=null;
@@ -1211,20 +1294,33 @@ const cwName = (c) => (c.startsWith("DS/") ? `CodeWarrior for DS ${c.slice(3)}` 
 function openExport() {
   const fork = S.ov.kind === "fork";
   dialog(fork ? "The source code" : "Export the source code", `<p id="srcText"></p><p class="muted small" id="srcWhen"></p><div class="src-state" id="srcState"></div>
-    <div class="row"><button class="primary" id="srcExport" type="button">Export project</button><button class="ghost" id="srcOpen" type="button">Open folder</button></div>
+    <div class="row"><button class="primary" id="srcExport" type="button">Export project</button><button class="ghost" id="srcOpen" type="button">Open folder</button><button class="ghost" id="srcOriginal" type="button" hidden>Open original checkout</button></div>
     <pre class="joblog tall" id="expLog" hidden></pre><div id="expResult"></div>`, "export");
   $("srcOpen").onclick = () => openFolder();
   $("srcExport").onclick = exportNow;
+  $("srcOriginal").onclick = async () => {
+    const button = $("srcOriginal");
+    button.disabled = true; button.textContent = "Opening…";
+    try {
+      const result = await api("/api/open", { method: "POST", body: { slug: S.slug, original: true } });
+      if (!result.ok) throw new Error(result.message || "Could not open the original checkout.");
+      toast("Opened the original checkout.");
+    } catch (e) { toast(e.message, "error"); }
+    finally { button.disabled = false; button.textContent = "Open original checkout"; }
+  };
   renderSource(S.ov);
 }
 const exportOpen = () => S.dialogKind === "export" && !$("dialog").hidden;
 function renderSource(ov) {
   const ex = ov.export, fork = ov.kind === "fork";
   $("srcExport").hidden = fork || !ov.exportable;
+  $("srcOriginal").hidden = !ov.rom_reference;
   $("srcWhen").textContent = !fork && ex ? `exported ${since(ex.t)}` : "";
   if (fork) {
     const rb = ov.rebuild;
-    $("srcText").innerHTML = ov.origin === "scratch"
+    $("srcText").innerHTML = ov.rom_reference
+      ? `This local analysis compares functions with your game. The original public checkout is preserved, and <code>reference/</code> contains a copy of its source for investigation. Matches are committed locally; rebuilding the whole game with those matches is not available yet.`
+      : ov.origin === "scratch"
       ? `This project <b>is</b> the source tree: a ${ov.layout || "decomp"} project that rebuilds your game on every build. Every match is committed to git in the project folder.`
         + (rb ? `<p class="small ${rb.identical ? "ok" : "warn-text"}">${rb.identical ? `✓ ${esc(rb.what || "The rebuilt game")} is your copy, byte for byte` + (/padding/.test(rb.detail) ? " (up to the padding at its end: your copy is trimmed)." : ".")
           : `The rebuilt game isn't your copy byte for byte yet: ${esc(rb.detail)}. Decompiling works anyway: every function is compared with your copy's own code.`}</p>` : "")

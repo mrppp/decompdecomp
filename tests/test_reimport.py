@@ -14,6 +14,24 @@ from decompnet.network import NetworkError
 from decompnet.rom import Picked, split
 
 
+def test_reimport_preserves_moved_symbol_bindings_in_saved_c():
+    from decompnet.app.engine.importing import _preserve_moved_references
+    from decompnet.rom.symbols import Symbol, SymbolTable
+
+    symbols = SymbolTable()
+    symbols.add(Symbol('old_func', 0x80002000, 8, 'func'))
+    symbols.add(Symbol('reimport_ref_80001000', 0x80003000, 4, 'data'))
+    source = 'extern int old_func; /* old_func */\nint f(void) { return old_func; }\n'
+    result = _preserve_moved_references(source, {'old_func': 0x80001000}, symbols)
+    assert result == ('extern int reimport_ref_80001000_1; /* old_func */\n'
+                      'int f(void) { return reimport_ref_80001000_1; }\n')
+    assert symbols.by_name['reimport_ref_80001000_1'].address == 0x80001000
+    assert symbols.by_name['old_func'].address == 0x80002000
+    before = set(symbols.by_name)
+    assert _preserve_moved_references('/* old_func */ "old_func"', {'old_func': 0x80001000}, symbols) == '/* old_func */ "old_func"'
+    assert set(symbols.by_name) == before
+
+
 def test_simultaneous_reimports_recheck_only_their_own_saved_sources(monkeypatch):
     from decompnet.app.engine.importing import ImportMixin
 
@@ -44,7 +62,8 @@ def test_simultaneous_reimports_recheck_only_their_own_saved_sources(monkeypatch
     assert seen == {'one': [('one', 'one source', None)], 'two': [('two', 'two source', None)]}
 
 
-def test_reimport_rejudge_releases_only_its_own_claims(tmp_path):
+def test_reimport_rejudge_releases_only_its_own_claims(tmp_path, monkeypatch):
+    from decompnet.app.engine import importing
     net = RomNetwork(tmp_path/'app.db', tmp_path)
     with net.store.tx() as db:
         pid = db.execute('INSERT INTO projects(slug,name,root,arch,config) VALUES(?,?,?,?,?)',
@@ -73,13 +92,18 @@ def test_reimport_rejudge_releases_only_its_own_claims(tmp_path):
     net._judge_kept_matches('game', [('first', 'int x;', agent.id)], lambda _: None)
     assert seen[-1] == 'first'
     assert store.one('SELECT COUNT(*) AS n FROM claims')['n'] == 1
-    before = list(seen)
-    net._judge_kept_matches('game', [('user_claim', 'int z;', agent.id)], lambda _: None)
-    assert seen == before
-    assert store.one('SELECT claimed_at FROM claims WHERE function_id=?', existing['id'])['claimed_at'] == 1.0
-
-    with store.tx() as db:
-        db.execute('DELETE FROM claims WHERE function_id=?', (existing['id'],))
+    waited = []
+    def release(_):
+        assert store.one('SELECT claimed_at FROM claims WHERE function_id=?', existing['id'])['claimed_at'] == 1.0
+        waited.append(True)
+        with store.tx() as db:
+            db.execute('DELETE FROM claims WHERE function_id=?', (existing['id'],))
+    monkeypatch.setattr(importing, 'time', SimpleNamespace(time=importing.time.time, sleep=release))
+    messages = []
+    net._judge_kept_matches('game', [('user_claim', 'int z;', agent.id)], messages.append)
+    assert waited == [True] and seen[-1] == 'user_claim'
+    assert any('waiting for its current claim' in message for message in messages)
+    assert store.one('SELECT COUNT(*) AS n FROM claims')['n'] == 0
     def interrupted(*args):
         raise RuntimeError('interrupted')
     net.attempt = interrupted
@@ -90,6 +114,139 @@ def test_reimport_rejudge_releases_only_its_own_claims(tmp_path):
     net._judge_kept_matches('game', [('removed', 'int preserved;', None)], lambda _: None)
     note = store.one("SELECT text FROM notes WHERE project_id=? AND function_id IS NULL", pid)
     assert 'removed' in note['text'] and 'int preserved;' in note['text']
+
+
+def test_reimport_rejudge_records_proven_retry_and_keeps_original(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    net = RomNetwork(tmp_path / 'app.db', tmp_path)
+    with net.store.tx() as db:
+        pid = db.execute('INSERT INTO projects(slug,name,root,arch,config) VALUES(?,?,?,?,?)',
+                         ('game', 'Game', str(tmp_path), 'mips', '{}')).lastrowid
+        fid = db.execute('INSERT INTO functions(project_id,name,size,n_insns,target,relocs,status,vram) '
+                         'VALUES(?,?,?,?,?,?,?,?)', (pid, 'work', 4, 1, b'\0' * 4, '[]', 'open', 0x80000000)).lastrowid
+    store = net.project_store(pid)
+    monkeypatch.setattr(net, 'console', lambda project: SimpleNamespace(
+        retry_reimport_source=lambda network, project, fn, source: 'rebound'))
+    seen = []
+
+    def attempt(agent, name, source, slug):
+        seen.append(source)
+        if source == 'rebound':
+            with store.tx() as db:
+                db.execute("UPDATE functions SET status='matched' WHERE id=?", (fid,))
+        return {'matched': source == 'rebound'}
+
+    monkeypatch.setattr(net, 'attempt', attempt)
+    net._judge_kept_matches('game', [('work', 'original', None)], lambda _: None)
+    assert seen == ['original', 'rebound']
+    assert 'original' in store.one('SELECT text FROM notes WHERE function_id=?', fid)['text']
+    assert store.one('SELECT status FROM functions WHERE id=?', fid)['status'] == 'matched'
+    assert store.one('SELECT COUNT(*) AS n FROM claims')['n'] == 0
+
+
+def test_reimport_wait_can_be_stopped_without_releasing_another_claim(tmp_path, monkeypatch):
+    from decompnet.app.engine import importing
+
+    net = RomNetwork(tmp_path/'app.db', tmp_path)
+    with net.store.tx() as db:
+        pid = db.execute('INSERT INTO projects(slug,name,root,arch,config) VALUES(?,?,?,?,?)',
+                         ('game', 'Game', str(tmp_path), 'mips', '{}')).lastrowid
+        fid = db.execute('INSERT INTO functions(project_id,name,size,n_insns,target,relocs,status,vram) '
+                         'VALUES(?,?,?,?,?,?,?,?)', (pid, 'work', 4, 1, b'\0'*4, '[]', 'open', 0x80000000)).lastrowid
+    store = net.project_store(pid)
+    agent = net.attribution_agent('author')
+    with store.tx() as db:
+        db.execute('INSERT INTO claims VALUES(?,?,?,?)', (fid, agent.id, 1.0, 9999999999.0))
+    waited = []
+    monkeypatch.setattr(importing, 'time', SimpleNamespace(time=importing.time.time, sleep=lambda _: waited.append(True)))
+    class Log:
+        def __call__(self, message): pass
+        def check_cancel(self):
+            if waited: raise RuntimeError('stopped')
+    with pytest.raises(RuntimeError, match='stopped'):
+        net._judge_kept_matches('game', [('work', 'saved source', agent.id)], Log())
+    assert store.one('SELECT claimed_at FROM claims WHERE function_id=?', fid)['claimed_at'] == 1.0
+
+
+def test_reimport_wait_keeps_another_workers_match_and_saves_old_source(tmp_path, monkeypatch):
+    from decompnet.app.engine import importing
+
+    net = RomNetwork(tmp_path/'app.db', tmp_path)
+    with net.store.tx() as db:
+        pid = db.execute('INSERT INTO projects(slug,name,root,arch,config) VALUES(?,?,?,?,?)',
+                         ('game', 'Game', str(tmp_path), 'mips', '{}')).lastrowid
+        fid = db.execute('INSERT INTO functions(project_id,name,size,n_insns,target,relocs,status,vram) '
+                         'VALUES(?,?,?,?,?,?,?,?)', (pid, 'work', 4, 1, b'\0'*4, '[]', 'open', 0x80000000)).lastrowid
+    store = net.project_store(pid)
+    agent = net.attribution_agent('author')
+    with store.tx() as db:
+        db.execute('INSERT INTO claims VALUES(?,?,?,?)', (fid, agent.id, 1.0, 9999999999.0))
+    def finish(_):
+        with store.tx() as db:
+            db.execute("UPDATE functions SET status='matched',matched_source=? WHERE id=?", ('new match', fid))
+            db.execute('DELETE FROM claims WHERE function_id=?', (fid,))
+    monkeypatch.setattr(importing, 'time', SimpleNamespace(time=importing.time.time, sleep=finish))
+    monkeypatch.setattr(net, 'attempt', lambda *a, **k: pytest.fail('must not replace another match'))
+    net._judge_kept_matches('game', [('work', 'old source', agent.id)], lambda _: None)
+    assert store.one('SELECT matched_source FROM functions WHERE id=?', fid)['matched_source'] == 'new match'
+    assert 'old source' in store.one('SELECT text FROM notes WHERE function_id=?', fid)['text']
+
+
+def test_reimport_does_not_wait_on_its_own_autopilot_claim(tmp_path, monkeypatch):
+    from decompnet.app.engine import importing, judging
+
+    net = RomNetwork(tmp_path/'app.db', tmp_path)
+    with net.store.tx() as db:
+        pid = db.execute('INSERT INTO projects(slug,name,root,arch,config) VALUES(?,?,?,?,?)',
+                         ('game', 'Game', str(tmp_path), 'mips', '{}')).lastrowid
+        for index, name in enumerate(('own', 'other')):
+            db.execute('INSERT INTO functions(project_id,name,size,n_insns,target,relocs,status,vram) '
+                       'VALUES(?,?,?,?,?,?,?,?)', (pid, name, 4, 1, b'\0'*4, '[]', 'open', 0x80000000+4*index))
+    agent = net.attribution_agent('autopilot')
+    store = net.project_store(pid)
+    other = net._function('other', 'game')
+    with store.tx() as db:
+        db.execute('INSERT INTO claims VALUES(?,?,?,?)', (other['id'], agent.id, 1.0, 9999999999.0))
+    waited = []
+    def release(_):
+        waited.append(True)
+        with store.tx() as db:
+            db.execute('DELETE FROM claims WHERE function_id=?', (other['id'],))
+    monkeypatch.setattr(judging, 'time', SimpleNamespace(sleep=release))
+    with importing._reimport_claim(net, 'game', 'own', agent):
+        assert net._yield_autopilot('own', 'game') is False
+        assert waited == []
+        assert net._yield_autopilot('other', 'game') is True
+        assert waited == [True]
+    assert getattr(net._compile_ahead_local, 'reimport_claim', None) is None
+    assert store.one('SELECT COUNT(*) AS n FROM claims')['n'] == 0
+
+
+def test_reimport_still_waits_if_its_claim_is_replaced(tmp_path, monkeypatch):
+    from decompnet.app.engine import importing, judging
+
+    net = RomNetwork(tmp_path/'app.db', tmp_path)
+    with net.store.tx() as db:
+        pid = db.execute('INSERT INTO projects(slug,name,root,arch,config) VALUES(?,?,?,?,?)',
+                         ('game', 'Game', str(tmp_path), 'mips', '{}')).lastrowid
+        db.execute('INSERT INTO functions(project_id,name,size,n_insns,target,relocs,status,vram) '
+                   'VALUES(?,?,?,?,?,?,?,?)', (pid, 'f', 4, 1, b'\0'*4, '[]', 'open', 0x80000000))
+    agent = net.attribution_agent('autopilot')
+    store = net.project_store(pid)
+    fn = net._function('f', 'game')
+    waited = []
+    def release(_):
+        waited.append(True)
+        with store.tx() as db:
+            db.execute('DELETE FROM claims WHERE function_id=?', (fn['id'],))
+    monkeypatch.setattr(judging, 'time', SimpleNamespace(sleep=release))
+    with importing._reimport_claim(net, 'game', 'f', agent):
+        with store.tx() as db:
+            db.execute('UPDATE claims SET claimed_at=? WHERE function_id=?', (1.0, fn['id']))
+        assert net._yield_autopilot('f', 'game') is True
+        assert waited == [True]
+    assert getattr(net._compile_ahead_local, 'reimport_claim', None) is None
 
 
 @pytest.mark.parametrize("legacy_reset",[False,True])
@@ -294,7 +451,10 @@ def test_reimport_still_blocks_projects_with_an_active_room(tmp_path):
 
 
 @pytest.mark.parametrize('derived', [False, True])
-def test_reimport_pairs_saved_matches_by_overlay_and_address(tmp_path, monkeypatch, derived):
+@pytest.mark.parametrize('unit_changed', [False, True])
+def test_reimport_pairs_saved_matches_by_overlay_and_address(tmp_path, monkeypatch, derived, unit_changed):
+    import hashlib
+
     from decompnet import consoles
 
     root = tmp_path / 'banks'
@@ -302,7 +462,9 @@ def test_reimport_pairs_saved_matches_by_overlay_and_address(tmp_path, monkeypat
     net = RomNetwork(tmp_path / 'banks.db', tmp_path)
     cfg = {'kind': 'rom', 'platform': 'n64', 'big_endian': True,
            'compiler': {'toolchain': 'gcc-2.7.2-kmc', 'flags': ['-O2']},
-           'rom': {'file': 'rom.z64', 'sha1': 'same', 'analysis_sha1': 'stale'}, 'segments': []}
+           'rom': {'file': 'rom.z64', 'sha1': 'same',
+                   'analysis_sha1': hashlib.sha1(b'derived image' if derived else bytes(16)).hexdigest()
+                   if unit_changed else 'stale'}, 'segments': []}
     originals = {}
     with net.store.tx() as db:
         pid = db.execute('INSERT INTO projects(slug,name,root,arch,config) VALUES(?,?,?,?,?)',
@@ -310,26 +472,27 @@ def test_reimport_pairs_saved_matches_by_overlay_and_address(tmp_path, monkeypat
         for index in [1, 2]:
             name = f'renamed_bank_{index}'
             body = bytes.fromhex(f'2402000{index}')
-            fid = db.execute('INSERT INTO functions(project_id,name,unit,vram,size,n_insns,target,relocs,status,matched_source) '
-                             'VALUES(?,?,?,?,?,?,?,?,?,?)', (pid, name, f'overlay_{index:03d}', 0x80300000,
-                              4, 1, body, '[]', 'matched', f'int {name}(void) {{ return {index}; }}')).lastrowid
+            fid = db.execute('INSERT INTO functions(project_id,name,unit,vram,size,n_insns,target,relocs,status,matched_source,rom_offset) '
+                             'VALUES(?,?,?,?,?,?,?,?,?,?,?)', (pid, name, f'overlay_{index:03d}', 0x80300000,
+                              4, 1, body, '[]', 'matched', f'int {name}(void) {{ return {index}; }}',
+                              index * 4 if unit_changed else None)).lastrowid
             originals[fid] = (name, body)
 
     def replacement(work, *a, **kw):
         functions = []
         # Reverse order to catch accidental address-only pairing and stolen match identities.
         for index in [2, 1]:
-            unit = f'overlay_{index:03d}'
+            unit = f'{"renamed" if unit_changed else "overlay"}_{index:03d}'
             line = split.AsmLine(index * 4, 0x80300000, 0x24020000 + index, 'addiu', f'v0, zero, {index}')
             functions.append(split.RomFunction(f'func_80300000_{unit}', 0x80300000, index * 4, unit,
                                                 [line], work / (unit + '.s')))
+        (work/'splat.yaml').write_text('segments: []\n')
         if derived:(work/'analysis.bin').write_bytes(b'derived image')
         return split.SplitResult(functions, [], [], {}, work / 'splat.yaml', 'KMC', '', image='analysis.bin' if derived else 'rom.z64')
     monkeypatch.setattr(split, 'split_rom', replacement)
     picked = Picked('n64', bytes(16), 'rom.z64', {'title': 'Banks', 'size': 16, 'sha1': 'same',
                     'game_code': 'DEMO', 'region': 'Test', 'compiler_guess': 'KMC'}, True)
     net.import_split(consoles.get('n64'), picked, reimport_slug='banks', log=lambda *_: None)
-    import hashlib
     recorded = net.cfg(net.project_row('banks'))['rom']
     assert recorded['sha1'] == 'same'
     assert recorded['analysis_sha1'] == hashlib.sha1(b'derived image' if derived else bytes(16)).hexdigest()
@@ -337,6 +500,53 @@ def test_reimport_pairs_saved_matches_by_overlay_and_address(tmp_path, monkeypat
         row = net.store.one('SELECT * FROM functions WHERE id=?', fid)
         assert row['name'] == name and row['target'] == body and row['status'] == 'matched'
     assert len(net.store.all('SELECT * FROM functions WHERE project_id=?', pid)) == 2
+
+
+@pytest.mark.parametrize('saved_status', ['matched', 'open'])
+def test_reimport_rejudges_saved_c_when_a_referenced_symbol_moves(tmp_path, monkeypatch, saved_status):
+    import hashlib
+
+    from decompnet import consoles
+
+    root = tmp_path/'game'
+    root.mkdir()
+    image = bytes.fromhex('2402000124020002') + bytes(8)
+    cfg = {'kind': 'rom', 'platform': 'n64', 'big_endian': True,
+           'compiler': {'toolchain': 'gcc-2.7.2-kmc', 'flags': ['-O2']},
+           'rom': {'file': 'rom.z64', 'sha1': 'same', 'analysis_sha1': hashlib.sha1(image).hexdigest()},
+           'segments': []}
+    net = RomNetwork(tmp_path/'app.db', tmp_path)
+    source = 'extern int moved; int keep(void) { return moved; }'
+    with net.store.tx() as db:
+        pid = db.execute('INSERT INTO projects(slug,name,root,arch,config) VALUES(?,?,?,?,?)',
+                         ('game', 'Game', str(root), 'mips', json.dumps(cfg))).lastrowid
+        for name, addr, offset, word, text in [('keep', 0x80000000, 0, image[:4], source),
+                                                ('moved', 0x80001000, 4, image[4:8], 'int moved(void) { return 2; }')]:
+            status = saved_status if name == 'keep' else 'matched'
+            db.execute('INSERT INTO functions(project_id,name,unit,vram,rom_offset,size,n_insns,target,relocs,status,matched_source,best_source) '
+                       'VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
+                       (pid, name, 'unit', addr, offset, 4, 1, word, '[]', status,
+                        text if status == 'matched' else None, text if status == 'open' else None))
+            db.execute('INSERT INTO symbols(project_id,name,address,size,kind) VALUES(?,?,?,?,?)',
+                       (pid, name, addr, 4, 'func'))
+    def replacement(work, *args, **kwargs):
+        (work/'splat.yaml').write_text('segments: []\n')
+        functions = [split.RomFunction('keep', 0x80000000, 0, 'unit',
+                     [split.AsmLine(0, 0x80000000, 0x24020001, 'addiu', 'v0, zero, 1')], work/'keep.s'),
+                     split.RomFunction('new_moved', 0x80002000, 4, 'unit',
+                     [split.AsmLine(4, 0x80002000, 0x24020002, 'addiu', 'v0, zero, 2')], work/'moved.s')]
+        return split.SplitResult(functions, [], [], {}, work/'splat.yaml', 'KMC', '', image='rom.z64')
+    monkeypatch.setattr(split, 'split_rom', replacement)
+    picked = Picked('n64', image, 'rom.z64', {'title': 'Game', 'size': len(image), 'sha1': 'same',
+                    'game_code': 'DEMO', 'region': 'Test', 'compiler_guess': 'KMC'}, True)
+    queued = []
+    net.import_split(consoles.get('n64'), picked, reimport_slug='game', rejudge_out=queued, log=lambda *_: None)
+    row = net.store.one('SELECT * FROM functions WHERE project_id=? AND name=?', pid, 'keep')
+    assert row['status'] == 'open' and row['matched_source'] is None
+    assert row['best_source'] == 'extern int reimport_ref_80001000; int keep(void) { return reimport_ref_80001000; }'
+    assert ('keep', row['best_source'], None) in queued
+    assert net.store.one('SELECT address FROM symbols WHERE project_id=? AND name=?', pid, 'reimport_ref_80001000')['address'] == 0x80001000
+    assert source in net.store.one('SELECT text FROM notes WHERE function_id=?', row['id'])['text']
 
 
 def test_reimport_keeps_agents_names_and_judges_c_whose_references_were_read_anew(tmp_path, monkeypatch):
@@ -359,6 +569,9 @@ def test_reimport_keeps_agents_names_and_judges_c_whose_references_were_read_ane
             "VALUES(?,?,?,?,?,?,?,?,?,?)",
             (pid, "race_update", 4, 1, bytes.fromhex("24020001"), "[]", "matched",
              "void race_update(void) { gRecords = 0; }", helper.id, 0x80000000)).lastrowid
+        db.execute("UPDATE functions SET unit='private_source' WHERE id=?", (fid,))
+        db.execute("INSERT INTO context_versions(project_id,version,header,message,created_at,unit) "
+                   "VALUES(?,1,'private types','source',1,'private_source')", (pid,))
         for name, address, size, kind in (("gRecords", 0x800C35A0, 0, "data"), ("gSlotState", 0x800C35A0, 0, "data"),
                                           ("gLapCount", 0x800D0000, 0, "bss"), ("gStreamState", 0x800C02AE, 0, "bss"),
                                           ("stream_state", 0x800C02AE, 0, "bss")):
@@ -420,8 +633,9 @@ def test_reimport_keeps_agents_names_and_judges_c_whose_references_were_read_ane
     assert "D_800C02AE" not in sizes
     assert names["gLapCount"] == 0x800D0000 and names["D_800CFFF0"] == 0x800CFFF0  # inside a sized block
     assert judged == [("claude-helper", "race_update", "void race_update(void) { gRecords = 0; }")]
-    row = net.store.one("SELECT status, best_source FROM functions WHERE id=?", fid)
+    row = net.store.one("SELECT status, best_source, unit FROM functions WHERE id=?", fid)
     assert row["status"] == "open" and row["best_source"] == "void race_update(void) { gRecords = 0; }"
+    assert row["unit"] == "private_source"
     assert any("0 of 1 still match" in m for m in messages)
 
 
@@ -534,6 +748,7 @@ def test_reimport_aborts_if_entries_change_after_preservation_stage(tmp_path, mo
     def replacement(work, *args, **kwargs):
         line = split.AsmLine(0,0x80001000,0,'nop','')
         fn = split.RomFunction('new',0x80001000,0,'code',[line],work/'new.s')
+        (work/'splat.yaml').write_text('segments: []\n')
         return split.SplitResult([fn],[],[split.Segment('code',0,16,0x80001000)],{},work/'splat.yaml','KMC','',image='rom.z64')
 
     def changed_during_stage(network, project, result, data, rows, log):
@@ -576,16 +791,34 @@ def test_reimport_rechecks_saved_c_for_exact_entry_recreated_after_boundary_repa
     assert saved['status'] == 'open' and saved['best_source'] == old['matched_source']
 
 
-def test_reimport_queues_a_match_recreated_by_boundary_repair(tmp_path, monkeypatch):
+def test_reimport_keeps_a_recreated_open_entrys_best_attempt_before_recheck(tmp_path):
+    from decompnet.app.engine.importing import _recreated_matches
+
+    net=RomNetwork(tmp_path/'app.db',tmp_path)
+    with net.store.tx() as db:
+        pid=db.execute('INSERT INTO projects(slug,name,root,arch,config) VALUES(?,?,?,?,?)',
+                       ('game','Game',str(tmp_path),'mips','{}')).lastrowid
+        db.execute("INSERT INTO functions(project_id,name,vram,rom_offset,size,n_insns,target,relocs,status) VALUES(?,?,?,?,?,?,?,?,?)",
+                   (pid,'returned',0x80001000,0x1000,8,2,b'\0'*8,'[]','open'))
+    old={'name':'returned','vram':0x80001000,'rom_offset':0x1000,'size':8,'target':b'\0'*8,
+         'status':'open','best_source':'int returned(void) { return 0; }','best_agent_id':None}
+    assert _recreated_matches(net,pid,{'returned':old},True)==[('returned',old['best_source'],None)]
+    row=net.project_store(pid).one('SELECT status,best_source,best_score FROM functions WHERE project_id=?',pid)
+    assert row['status']=='open' and row['best_source']==old['best_source'] and row['best_score']==200
+
+
+@pytest.mark.parametrize('extended', [False, True])
+def test_reimport_queues_a_match_recreated_by_boundary_repair(tmp_path, monkeypatch, extended):
     import hashlib
 
     root = tmp_path/'game'
     root.mkdir()
-    (root/'old.z64').write_bytes(b'original')
+    old_image = bytes(16)
+    (root/'old.z64').write_bytes(old_image)
     net = RomNetwork(tmp_path/'app.db', tmp_path)
-    image = bytes(16)
+    image = old_image + (bytes(16) if extended else b'')
     cfg = {'kind':'rom', 'platform':'n64', 'big_endian':True,
-           'rom':{'file':'old.z64','sha1':'same','analysis_sha1':hashlib.sha1(image).hexdigest()},
+           'rom':{'file':'old.z64','sha1':'same','analysis_sha1':hashlib.sha1(old_image).hexdigest()},
            'segments':[], 'compiler':{'toolchain':'gcc-2.7.2-kmc','flags':['-O2']}}
     with net.store.tx() as db:
         pid = db.execute('INSERT INTO projects(slug,name,root,arch,config) VALUES(?,?,?,?,?)',
@@ -611,7 +844,7 @@ def test_reimport_queues_a_match_recreated_by_boundary_repair(tmp_path, monkeypa
         fn = split.RomFunction('new',0x80001000,0,'code',[line],work/'new.s')
         return split.SplitResult([fn],[],[split.Segment('code',0,16,0x80001000)],{},work/'splat.yaml','KMC','',image='rom.z64')
 
-    def repair(network, slug, log):
+    def repair(network, slug, log, **kwargs):
         with network.project_store(pid).tx() as db:
             db.execute('INSERT INTO functions(project_id,name,vram,rom_offset,size,n_insns,target,relocs,status) '
                        'VALUES(?,?,?,?,?,?,?,?,?)',(pid,'returned',0x80001008,8,4,1,bytes(4),'[]','open'))

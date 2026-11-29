@@ -163,6 +163,27 @@ def recover(image, found, taken=(), check=lambda: None, *, changed=()):
     return result, {lo for lo,_,vram in result if vram >= first}
 
 
+def _runtime_continuation(image,start,end,address,old,previous,verified,ranges):
+    """A witnessed bank can continue into two closed entries called by its verified predecessor."""
+    from ...arch.mips_code_recovery import called_extent
+
+    for lo,hi,base in previous:
+        if hi!=start or lo not in verified or base-lo!=address-start:
+            continue
+        if not any(a<=lo and end<=b and v-a==address-start for a,b,v in ranges):
+            continue
+        words=struct.unpack_from(f'>{(hi-lo)//4}I',image,lo)
+        targets={0x80000000|((word&0x03ffffff)<<2) for word in words if word>>26==3}
+        # A call to the old placement is contradictory evidence; don't choose a bank.
+        if any(old<=target<old+end-start for target in targets):
+            continue
+        closed={target for target in targets if address<=target<address+end-start
+                and called_extent(image,start+target-address,end,target,cpu='vr4300')}
+        if len(closed)>=2:
+            return True
+    return False
+
+
 def runtime_mappings(image, found, ranges, taken=()):
     """Apply RAM-observed placements when internal calls also support them."""
     result, changed = [], set()
@@ -187,9 +208,33 @@ def runtime_mappings(image, found, ranges, taken=()):
             offsets = [4*i for i, word in enumerate(words)
                        if is_frame(word) or i >= 2 and words[i-2] == JR_RA]
             calls = {0x80000000 | ((word & 0x03ffffff) << 2) for word in words if word >> 26 == 3}
+            if start == lo and address in calls and 0 not in offsets:
+                # A bank may start with a called leaf instead of a stack frame.
+                # Count it only when its complete body closes at this mapping.
+                from ...arch.mips_code_recovery import leaf_extent
+                if leaf_extent(image, start, end, address, cpu='vr4300'):
+                    offsets.append(0)
             actual = len(calls & {address+offset for offset in offsets})
             previous = len(calls & {old+offset for offset in offsets})
-            if address != old and actual >= 3 and actual > previous:
+            # A KSEG0 placement beyond the N64's maximum RDRAM cannot be the
+            # execution address. Two independently closed internal callees
+            # corroborate the unique RAM-observed alternative in that case.
+            unreachable = 0x80800000 <= old < 0x81000000 and previous == 0 and actual >= 2
+            if unreachable:
+                from ...arch.mips_code_recovery import called_extent, leaf_extent
+
+                closed = 0
+                for target in calls & {address + offset for offset in offsets}:
+                    at = start + target - address
+                    if (called_extent(image, at, end, target, cpu='vr4300')
+                            or leaf_extent(image, at, end, target, cpu='vr4300')):
+                        closed += 1
+                        if closed == 2:
+                            break
+                unreachable = closed >= 2
+            if address != old and (actual >= 3 and actual > previous or
+                                   unreachable or
+                                   _runtime_continuation(image,start,end,address,old,result,changed,ranges)):
                 parts.append((start,end,address))
                 corrected.add(start)
             else:
@@ -247,13 +292,40 @@ def safe_scopes(found, scoped, taken):
     return all_inferred if scopes_fit(found, all_inferred, taken) else None
 
 
+def resident_children(config, found, scoped, taken):
+    """Keep a recovered child in its resident scope when its mapping permits it."""
+    rows = config['segments']
+    top = {row['start'] for row in rows if isinstance(row, dict) and row.get('type') == 'code'}
+    children = set()
+    for lo, hi, address in found:
+        if lo not in scoped or lo in top:
+            continue
+        for index, row in enumerate(rows[:-1]):
+            if not isinstance(row, dict) or row.get('type') != 'code' or row.get('exclusive_ram_id'):
+                continue
+            following = rows[index+1]
+            end = following[0] if isinstance(following, list) else following.get('start')
+            if (isinstance(end, int) and isinstance(row.get('vram'), int)
+                    and row['start'] <= lo < hi <= end
+                    and row['vram'] + lo - row['start'] == address):
+                children.add(lo)
+                break
+    reduced = scoped - children
+    return reduced if children and scopes_fit(found, reduced, taken) else scoped
+
+
 def scope(config, found, scoped):
     """Put each overlapping connected set into one exclusive address space."""
     if not scoped:
-        return
+        return True
     segments = {seg['start']: seg for seg in config['segments']
                 if isinstance(seg, dict) and seg.get('type') == 'code'}
     remaining = {lo for lo,_,_ in found if lo in scoped}
+    # A recovered range may have been inserted as a child of resident code,
+    # rather than as a separate bank. Scoping its parent would also scope other
+    # code; retain the earlier mappings instead of guessing or raising KeyError.
+    if not remaining <= segments.keys():
+        return False
     ranges = {lo:(vram,vram+hi-lo) for lo,hi,vram in found if lo in scoped}
     while remaining:
         pending = [min(remaining)]
@@ -272,6 +344,12 @@ def scope(config, found, scoped):
             name = segment['name']
             segment.update(exclusive_ram_id=ident, symbol_name_format=f'$VRAM_{name}',
                            symbol_name_format_no_rom=f'$VRAM_{name}')
+    return True
+
+
+def apply_scopes(config, found, scoped):
+    """Scope inferred banks and check every resident BSS they can touch."""
+    return scope(config, found, scoped) and scope_resident_bss(config)
 
 
 def scope_resident_bss(config):
@@ -313,6 +391,36 @@ def scope_resident_bss(config):
             return False
         if identities:
             updates.append((segment, identities.pop()))
+    # Splat treats all remaining global code as one range, including gaps.
+    # Scoping a resident BSS also scopes its text; an earlier global startup
+    # or a later global bank can make that text overlap the global envelope.
+    # Leave the original mappings in place when that would make splitting fail.
+    changed = {id(segment) for segment, _ in updates}
+    global_ranges = []
+    for index, segment in enumerate(rows[:-1]):
+        if (not isinstance(segment, dict) or segment.get('type') != 'code'
+                or segment.get('exclusive_ram_id') or id(segment) in changed
+                or not isinstance(segment.get('vram'), int)):
+            continue
+        following = rows[index+1]
+        end = following[0] if isinstance(following, list) else following.get('start')
+        if not isinstance(end, int):
+            return False
+        start = segment['vram']
+        bss = segment.get('bss_size') or 0
+        if not isinstance(bss, int) or bss < 0:
+            return False
+        global_ranges.append((start, start+end-segment['start']+bss))
+    if global_ranges:
+        low = min(start for start, _ in global_ranges)
+        high = max(end for _, end in global_ranges)
+        for segment, _ in updates:
+            index = next(i for i, row in enumerate(rows) if row is segment)
+            following = rows[index+1]
+            end = following[0] if isinstance(following, list) else following['start']
+            start = segment['vram']
+            if start < high and low < start+end-segment['start']+segment['bss_size']:
+                return False
     for segment, ident in updates:
         segment['exclusive_ram_id'] = ident
     return True

@@ -21,6 +21,13 @@ mod hosted;
 mod native;
 mod rom_judge;
 mod desktop_judge;
+mod entry_fixes;
+mod elf_extract;
+mod scoring;
+mod twins_prints;
+mod automatic_boundaries;
+mod candidate_runner;
+mod deep_frontier;
 mod mips_link;
 mod mips_elf;
 mod mips_ecoff;
@@ -30,9 +37,12 @@ mod mips_diff;
 mod matching_blocks;
 mod mips_rom;
 mod mips_uso;
+mod mips_batch;
 mod rom_project;
 mod verifier;
 mod window;
+mod window_db;
+mod window_static;
 
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
@@ -84,6 +94,8 @@ struct Config {
     window_reader: Option<String>,
     window_reads: Vec<window::Read>,
     window_reader_limit: Duration,
+    window_db: Option<String>,
+    window_static: Option<String>,
     /// Tools the agent may leave behind (release_function): after `ack_deadline` the agent hears "accepted" and
     /// moves on while the call keeps running in the app. Kept in `journal` until the app answers, so a restart
     /// loses none; the agent's later calls to the app wait for it, so they see it done; the app's answer comes
@@ -114,6 +126,8 @@ impl Config {
             window_reader: None,
             window_reads: Vec::new(),
             window_reader_limit: Duration::from_secs(10),
+            window_db: None,
+            window_static: None,
             ack_tools: HashSet::new(),
             ack_deadline: Duration::from_secs(3),
             journal: None,
@@ -159,6 +173,8 @@ impl Config {
                         .collect::<Result<_, _>>()?
                 }
                 "--window-reader-limit" => config.window_reader_limit = seconds(value()?)?,
+                "--window-db" => config.window_db = Some(value()?),
+                "--window-static" => config.window_static = Some(value()?),
                 "--ack-tools" => {
                     config.ack_tools = value()?.split(',').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect()
                 }
@@ -1080,6 +1096,27 @@ fn main() {
     if args.as_slice() == ["desktop-judge"] {
         std::process::exit(desktop_judge::serve());
     }
+    if args.as_slice() == ["entry-fixes"] {
+        std::process::exit(entry_fixes::serve());
+    }
+    if args.as_slice() == ["twins-prints"] {
+        std::process::exit(twins_prints::serve());
+    }
+    if args.as_slice() == ["scoring-diff"] {
+        std::process::exit(scoring::serve());
+    }
+    if args.as_slice() == ["elf-extract"] {
+        std::process::exit(elf_extract::serve());
+    }
+    if args.as_slice() == ["automatic-boundaries"] {
+        std::process::exit(automatic_boundaries::serve());
+    }
+    if args.as_slice() == ["candidate-runner"] {
+        std::process::exit(candidate_runner::serve());
+    }
+    if args.as_slice() == ["deep-frontier"] {
+        std::process::exit(deep_frontier::serve());
+    }
     gateway_main(args);
 }
 
@@ -1163,12 +1200,24 @@ async fn gateway_main(mut args: Vec<String>) {
             }
         };
         let port = bound.local_addr().expect("bound address").port();
+        let window_secret = std::env::var("DECOMP_GATEWAY_WINDOW_SECRET").ok();
+        let db = window_db::WindowDb::from_config(
+            config.window_db.as_deref(),
+            config.state.as_deref(),
+            window_secret.clone(),
+        );
+        let static_files = window_static::WindowStatic::from_config(
+            config.window_static.as_deref(),
+            window_secret,
+        );
         let config = window::Config {
             upstream: upstream.trim_end_matches('/').to_string(),
             reader: config.window_reader.clone().map(|r| r.trim_end_matches('/').to_string()),
             reads: config.window_reads.clone(),
             reader_limit: config.window_reader_limit,
             head_limit: config.upstream_limit,
+            db,
+            static_files,
         };
         let proxy = match window::Window::new(config, port) {
             Ok(proxy) => Arc::new(proxy),

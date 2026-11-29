@@ -106,7 +106,7 @@ def extent(image, start, end, vram, order, cpu="", *, table_ranges=(), mapping_c
                                  'targets':[vram+t for t in destinations], 'source':'loader relocation'})
                 pending.extend(start+t for t in destinations)
                 continue
-            table=jump_table(image,start,end,vram,at,order,table_ranges,mapping_choices) if len(tables)<8 else None
+            table=jump_table(image,start,end,vram,at,order,table_ranges,mapping_choices,cpu=cpu) if len(tables)<8 else None
             if table:
                 tables.append(table)
                 if table['state']=='validated':
@@ -137,7 +137,8 @@ def extent(image, start, end, vram, order, cpu="", *, table_ranges=(), mapping_c
 
 
 def audit(image, segments, functions, *, big_endian=True, cpu="", progress=lambda _:None, data_mappings=(),
-          review_ranges=(), full_scan=False, check=lambda:None, entrypoints=(), callback_checkpoint=None):
+          review_ranges=(), full_scan=False, check=lambda:None, entrypoints=(), callback_checkpoint=None,
+          candidate_store=None):
     """Frozen image + known code ranges. Even closed direct flow remains review-only."""
     order='big' if big_endian else 'little'
     spans=sorted((s['rom_start'],s['rom_end'],s['vram']) for s in segments)
@@ -176,7 +177,7 @@ def audit(image, segments, functions, *, big_endian=True, cpu="", progress=lambd
             raise ValueError('Review ranges must be aligned original-image intervals.')
         regions=sorted(set((max(a,lo),min(b,hi),kind) for a,b,kind in regions for lo,hi in review_ranges if a<hi and lo<b))
     starts=[a for a,_,_ in regions]
-    candidates={};references=0;overflow=False
+    candidates=candidate_store if candidate_store is not None else {};references=0;overflow=False
     def region_at(offset):
         index=bisect_right(starts,offset)-1
         if index>=0 and offset<regions[index][1]:return regions[index]
@@ -238,6 +239,12 @@ def audit(image, segments, functions, *, big_endian=True, cpu="", progress=lambd
             elif op in (1,4,5,6,7,20,21,22,23) or (op==17 and (w>>21)&31==8):
                 d=w&0xffff;target=pc+4+(d-0x10000 if d&0x8000 else d)*4
             else:continue
+            # A non-linking branch back into its own function stays in that
+            # function's active mapping. Trying every other overlay mapping
+            # otherwise turns ordinary loops into thousands of raw-gap leads.
+            link_branch = op == 1 and (w >> 16) & 31 in (16, 17, 18, 19)
+            if op != 3 and not link_branch and fn['vram'] <= target < fn['vram'] + fn['size']:
+                continue
             for mapping in ordered_mappings:
                 row=seed(target-mapping,target,'incoming direct transfer')
                 if row is None:continue
@@ -316,13 +323,32 @@ def audit(image, segments, functions, *, big_endian=True, cpu="", progress=lambd
                 if info['return_sites'] and info['decoded_instructions']>=4:
                     candidates[key]=dict(rom_offset=at,vram=at+mapping,gap_start=lo,gap_end=hi,
                                          region=region_name,evidence='frame/return pattern only',incoming=[],pointer_references=[],**info);hints+=1
+                    if full_scan and info['direct_flow_closed']:
+                        # A compiler can schedule instructions before the stack frame. These are
+                        # review leads until an observed call establishes the actual entry.
+                        from .mips_code_recovery import called_extent
+
+                        end = at + info['extent_bytes']
+                        for lead in range((max(lo, at - 32) + 3) & ~3, at, 4):
+                            size = called_extent(image, lead, end, lead + mapping,
+                                                 big_endian=big_endian, cpu=cpu)
+                            if size != end - lead:
+                                continue
+                            lead_key = (lead, lead + mapping)
+                            if lead_key not in candidates:
+                                candidates[lead_key] = dict(rom_offset=lead, vram=lead + mapping,
+                                    gap_start=lo, gap_end=hi, region=region_name,
+                                    evidence='possible instructions before frame', incoming=[], pointer_references=[])
         completed_bytes+=hi-lo
-    rows=[]
-    for index,row in enumerate(candidates.values()):
+    from .audit_spool import editable
+    rows=candidates if candidate_store is not None else []
+    source=editable(candidates) if candidate_store is not None else candidates.values()
+    for index,row in enumerate(source):
         check()
         if not index % 128:progress({'phase':'Checking candidate flow','step':5,'steps':6,'done':index,'total':len(candidates)})
         info=extent(image,row['rom_offset'],min(row['gap_end'],row['rom_offset']+0x10000),row['vram'],order,cpu,table_ranges=table_ranges,mapping_choices=mapping_choices)
-        rows.append({**row,**info,'review_only':True})
+        if candidate_store is not None:row.update({**info,'review_only':True})
+        else:rows.append({**row,**info,'review_only':True})
     from .mips_indirect import consumers
     unresolved_callbacks=[]
     progress({'phase':'Checking indirect references','step':6,'steps':6})

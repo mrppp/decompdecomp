@@ -36,35 +36,95 @@ def object_for(obj, name, code):
     return bytes(data)
 
 
+def verified_image_reader(root, manifest):
+    """Read only unambiguous, explicitly mapped bytes from the verified original image."""
+    image=(root/manifest['image']).read_bytes()
+    if hashlib.sha1(image).hexdigest()!=manifest['sha1']:
+        raise ValueError('Restore the verified game image before checking an entry.')
+    ranges=[]
+    for s in manifest['segments']:
+        if s['kind'] != 'code':
+            continue
+        start, end = s['start'], s['end'] if s['end'] is not None else len(image)
+        # A split can leave an empty code segment where raw data starts. It
+        # contributes no readable bytes, but is not an invalid mapping.
+        if start == end and 0 <= start <= len(image):
+            continue
+        ranges.append(dict(rom_start=start,rom_end=end,vram=s['vram']))
+    ranges += manifest.get('data_mappings',[])
+    for s in ranges:
+        if not 0<=s['rom_start']<s['rom_end']<=len(image):
+            raise ValueError('A reviewed data mapping exceeds the verified image.')
+    def read(addr,n):
+        hits=[s for s in ranges if s['vram']<=addr and addr+n<=s['vram']+s['rom_end']-s['rom_start']]
+        offsets={s['rom_start']+addr-s['vram'] for s in hits}
+        if len(offsets)>1:
+            raise ValueError(f'Overlapping image mappings disagree about constant 0x{addr:08X} ({n} bytes).')
+        if offsets:
+            at=offsets.pop();return image[at:at+n]
+        return None
+    return image, read
+
+
+def verify_target(image, manifest, fn, target):
+    """Only the verified image, never a changed assembly file, supplies reference bytes."""
+    offset=fn.get('rom')
+    address=fn.get('vram')
+    code=target.code
+    if (not code or not isinstance(offset, int) or offset<0 or offset+len(code)>len(image)
+            or image[offset:offset+len(code)]!=code):
+        raise ValueError('The target assembly does not match the verified image at its recorded offset.')
+    if (not isinstance(address, int) or target.vram!=address or not any(
+            s['kind']=='code' and s['start']<=offset and offset+len(code)<=(s['end'] or len(image))
+            and s['vram']+offset-s['start']==address for s in manifest['segments'])):
+        raise ValueError('The target address does not match the verified image mapping.')
+
+
+def shared_delay_target(image, manifest, fn, target):
+    """Restore a shared delay slot omitted from splat's shorter assembly entry."""
+    spec = fn.get('shared_delay')
+    if not spec:
+        return target
+    size, offset, address = spec.get('size'), fn.get('rom'), fn.get('vram')
+    if (type(size) is not int or size < 12 or size % 4 or type(offset) is not int or offset < 0
+            or type(address) is not int or offset + size > len(image)
+            or target.vram != address or target.code != image[offset:offset + size - 4]
+            or not any(f.get('rom') == offset + size - 4 and f.get('vram') == address + size - 4
+                       for f in manifest['functions'])
+            or int.from_bytes(image[offset + size - 8:offset + size - 4],
+                              'big' if manifest['big_endian'] else 'little') != 0x03e00008):
+        raise ValueError('The shared delay-slot entry no longer matches the verified image and next function.')
+    try:
+        relocs = match.RomTarget.relocs_from_json(spec['relocs'])
+    except (KeyError, TypeError, ValueError) as error:
+        raise ValueError('The shared delay-slot relocation record is invalid.') from error
+    return match.RomTarget(fn['name'], address, image[offset:offset + size], relocs,
+                           manifest['big_endian'], manifest.get('gp') or 0)
+
+
 def write(root, manifest, fn, path):
     """Rejudge the current compiled object against the verified image before extracting its entry."""
-    image=(root/manifest['image']).read_bytes()
-    if hashlib.sha1(image).hexdigest()!=manifest['sha1']:raise ValueError('Restore the verified game image before extracting an entry.')
+    image,read=verified_image_reader(root,manifest)
     table=SymbolTable([Symbol(n,a,0,'data') for n,a in manifest['symbols'].items()]+
                       [Symbol(d['name'],d['vram'],d.get('size',0),'data') for d in manifest.get('data',[])]+
                       [Symbol(n,a,0,'data') for n,a in manifest.get('labels',{}).items() if n not in manifest['symbols']]+
                       [Symbol(f['name'],f['vram'],0,'func') for f in manifest['functions']])
     target=match.target_from_split(split.parse_function(root/fn['asm'],fn['seg'],manifest['big_endian']),table.resolve,
                                    manifest['big_endian'],manifest.get('gp') or 0)
-    # Some old exports kept readonly pools as raw blobs, outside their code
-    # parents. Only explicit reviewed mappings may expose those bytes; never
-    # guess an address delta merely to make the judge accept a constant.
-    ranges=[dict(rom_start=s['start'],rom_end=s['end'] or len(image),vram=s['vram'])
-            for s in manifest['segments'] if s['kind']=='code']+manifest.get('data_mappings',[])
-    for s in ranges:
-        if not 0<=s['rom_start']<s['rom_end']<=len(image):raise ValueError('A reviewed data mapping exceeds the verified image.')
-    def read(addr,n):
-        hits=[s for s in ranges if s['vram']<=addr and addr+n<=s['vram']+s['rom_end']-s['rom_start']]
-        offsets={s['rom_start']+addr-s['vram'] for s in hits}
-        if len(offsets)>1:raise ValueError(f'Overlapping image mappings disagree about constant 0x{addr:08X} ({n} bytes).')
-        if offsets:
-            at=offsets.pop();return image[at:at+n]
-        return None
+    target=shared_delay_target(image,manifest,fn,target)
+    verify_target(image,manifest,fn,target)
     name=fn.get('symbol') or fn['name']  # the C's name for it (export.py: splat's may be the automatic one)
-    obj=path.read_bytes();linked=match.link(obj,name,target,table,read)
+    from decompnet.consoles import get
+
+    console = get(manifest.get('platform'))
+    linker = console.link_function if console.rust_desktop_judge else match.link
+    obj = path.read_bytes()
+    linked = linker(obj, name, target, table, read)
     if not linked.exact or linked.linked_code is None:
         raise ValueError('Entry extraction requires freshly verified exact code and data: '+'; '.join(linked.problems))
     if linked.missing_data_reads:
         details=', '.join(f'0x{addr:08X}–0x{addr+n:08X} ({n} bytes)' for addr,n in sorted(set(linked.missing_data_reads))[:16])
         raise ValueError(f'{name}: unverified constant reads: {details}. End addresses are exclusive. Supply reviewed data_mappings in build.json; do not guess a ROM address delta.')
-    path.write_bytes(object_for(obj,name,linked.linked_code))
+    # The next independently emitted entry supplies the common delay word.
+    code = linked.linked_code[:-4] if fn.get('shared_delay') else linked.linked_code
+    path.write_bytes(object_for(obj,name,code))

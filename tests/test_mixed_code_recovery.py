@@ -106,6 +106,28 @@ def test_refine_keeps_a_long_scheduled_prefix_with_its_frame(tmp_path):
     assert 0x40 in cuts and 0x90 in cuts and 0x74 not in cuts
 
 
+@pytest.mark.parametrize('reference', ['none', 'call', 'branch', 'pointer'])
+def test_refine_keeps_unreferenced_call_continuations_in_one_unit(tmp_path, reference):
+    path, console = project(tmp_path)
+    image = bytearray((tmp_path/'rom.bin').read_bytes())
+    call = 0x0c000000 | ((BASE+0x40) >> 2 & 0x3ffffff)
+    image[0x18:0x20] = packed([call, 0])
+    image[0x20:0x28] = packed([0x24040001, 0x24050002])
+    if reference == 'call':
+        image[0x10:0x14] = packed([0x0c000000 | ((BASE+0x20) >> 2 & 0x3ffffff)])
+    if reference == 'branch':
+        image[0x10:0x14] = packed([0x10000003])
+    if reference == 'pointer':
+        image[-4:] = packed([BASE+0x20])
+    (tmp_path/'rom.bin').write_bytes(image)
+    asm(tmp_path/'asm/nonmatchings/unit/caller.s', list(struct.unpack('>8I', image[:0x20])), 0)
+    asm(tmp_path/'asm/nonmatchings/unit/continuation.s', list(struct.unpack('>2I', image[0x20:0x28])), 0x20)
+    asm(tmp_path/'asm/nonmatchings/unit/dropped.s', list(struct.unpack(f'>{(len(image)-0x28)//4}I', image[0x28:])), 0x28, raw=True)
+    assert mixed_code.refine(path, tmp_path, 'rom.bin', console, log=lambda _: None)
+    cuts = [part[0] for part in yaml.safe_load(path.read_text())['segments'][0]['subsegments']]
+    assert (0x20 in cuts) == (reference != 'none')
+
+
 @pytest.mark.parametrize('console_id',['n64','ps','ps2','psp'])
 def test_only_called_unowned_text_gets_new_source_boundaries(tmp_path,console_id):
     console=get(console_id)
@@ -123,6 +145,59 @@ def json_notes(tmp_path):
     import json
 
     return json.loads((tmp_path/'analysis-coverage.json').read_text())
+
+
+def test_lost_overlay_entries_are_anchored_in_their_own_bank(tmp_path):
+    config = {'segments': [
+        {'name': 'first', 'type': 'code', 'start': 0x100, 'vram': BASE,
+         'exclusive_ram_id': 'slot', 'subsegments': [[0x100, 'c', 'first']]},
+        {'name': 'second', 'type': 'code', 'start': 0x200, 'vram': BASE,
+         'exclusive_ram_id': 'slot', 'subsegments': [[0x200, 'c', 'second'], [0x280, 'data', 'data']]},
+        [0x300]]}
+    path = tmp_path/'game.yaml'
+    path.write_text(yaml.safe_dump(config, sort_keys=False))
+    missing = {(0x220, BASE+0x20, 0x27bdffe8)}
+    assert mixed_code._anchor_lost_overlay_entries(path, missing, {next(iter(missing)): 0x18})
+    result = yaml.safe_load(path.read_text())['segments']
+    assert result[0] == config['segments'][0]
+    assert [(s[0], s[1]) for s in result[1]['subsegments']] == [
+        (0x200, 'c'), (0x220, 'c'), (0x238, 'c'), (0x280, 'data')]
+
+    # An entry crossing explicit data cannot be made safe by changing its bank.
+    before = path.read_bytes()
+    crossing = {(0x278, BASE+0x78, 0x27bdffe8)}
+    assert not mixed_code._anchor_lost_overlay_entries(path, crossing, {next(iter(crossing)): 0x10})
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize('retry_restores', [True, False])
+def test_overlay_retry_keeps_only_a_split_that_preserves_all_entries(tmp_path, monkeypatch, retry_restores):
+    from decompnet.rom import split
+
+    path = tmp_path/'game.yaml'
+    initial = {'segments': [{'name': 'bank', 'type': 'code', 'start': 0x100, 'vram': BASE,
+                            'exclusive_ram_id': 'slot', 'subsegments': [[0x100, 'c', 'bank']]}, [0x200]]}
+    path.write_text(yaml.safe_dump(initial, sort_keys=False))
+    (tmp_path/'asm').mkdir()
+    key = (0x120, BASE+0x20, 0x27bdffe8)
+    def refine(*args, **kwargs):
+        monkeypatch.setattr(mixed_code, 'refine', lambda *a, **k: False)
+        return True
+    monkeypatch.setattr(mixed_code, 'refine', refine)
+    monkeypatch.setattr(mixed_code, '_detected_functions', lambda *args: {key: 0x18})
+    passes = []
+    def splat(args, root, log, **kwargs):
+        passes.append(yaml.safe_load(path.read_text()))
+        (root/'asm').mkdir()
+        return ''
+    monkeypatch.setattr(split, '_splat', splat)
+    monkeypatch.setattr(mixed_code, 'detected_entries',
+                        lambda *args: {key} if retry_restores and len(passes) == 2 else set())
+    mixed_code.run(path, tmp_path, 'rom.bin', get('n64'), log=lambda *_: None)
+    assert len(passes) == (2 if retry_restores else 3)
+    assert any(s[0] == 0x120 for s in passes[1]['segments'][0]['subsegments'])
+    if not retry_restores:
+        assert yaml.safe_load(path.read_text()) == initial
 
 
 @pytest.mark.parametrize('case',['no_call','data','overlap','invalid','bad_caller'])
@@ -180,7 +255,7 @@ def test_the_real_split_pipeline_recovers_code_after_invalid_words(tmp_path,monk
     assert [line.word for line in fn.lines]==BODY
     known=next(f for f in result.functions if f.vram==BASE)
     assert [line.word for line in known.lines]==[0x03E00008,0x24020003]
-    assert any('Recovered 1 directly called' in note for note in result.coverage_notes)
+    assert any('Recovered 1 framed entries with call evidence' in note for note in result.coverage_notes)
     assert (tmp_path/'rom.z64').read_bytes()==image
 
 
@@ -289,3 +364,27 @@ def test_anchor_does_not_create_a_source_unit_on_unentered_nop(tmp_path):
     starts = [part[0] for part in yaml.safe_load(path.read_text())['segments'][0]['subsegments']]
     assert 0x20 not in starts
     assert 0x40 in starts
+
+
+def test_quiet_long_frame_can_call_an_unambiguous_other_segment(tmp_path):
+    caller = [0x27BDFFE8, 0xAFBF0014, 0x24020001, 0, 0x8FBF0014, 0x03E00008, 0x27BD0018, 0]
+    body = [0x27BDFFE8, 0xAFBF0014, 0x0C000000 | ((BASE >> 2) & 0x3FFFFFF), 0]
+    body += [0x24020001] * 300
+    body += [0x8FBF0014, 0x03E00008, 0x27BD0018]
+    words = caller + [0x7000003F] * 8 + body + [0] * 4
+    (tmp_path/'rom.bin').write_bytes(packed(words))
+    cfg = {'options': {}, 'segments': [
+        {'name': 'caller', 'type': 'code', 'start': 0, 'vram': BASE, 'subsegments': [[0, 'c', 'caller']]},
+        {'name': 'unit', 'type': 'code', 'start': 32, 'vram': BASE+0x1000, 'subsegments': [[32, 'c', 'unit']]},
+        [len(words)*4]]}
+    path = tmp_path/'game.yaml'; path.write_text(yaml.safe_dump(cfg, sort_keys=False))
+    asm(tmp_path/'asm/nonmatchings/caller/caller.s', caller, 0)
+    raw = tmp_path/'asm/nonmatchings/unit/dropped.s'
+    asm(raw, words[8:], 32, raw=True)
+    text = raw.read_text()
+    for offset in reversed(range(32, len(words)*4, 4)):
+        text = text.replace(f'{BASE+offset:08X}', f'{BASE+0x1000+offset-32:08X}')
+    raw.write_text(text)
+    assert mixed_code.refine(path, tmp_path, 'rom.bin', get('n64'), log=lambda _: None)
+    cuts = [x[0] for x in yaml.safe_load(path.read_text())['segments'][1]['subsegments']]
+    assert 0x40 in cuts and 0x40+len(body)*4 in cuts

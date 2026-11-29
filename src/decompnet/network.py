@@ -611,7 +611,7 @@ def _ago(ts: float | None) -> str:
 def score_candidate(target, candidate, verdict, *, compare=None):
     diff = compare(target, candidate) if compare is not None else None
     if diff is None:
-        diff = scoring.diff(target, candidate)
+        diff = scoring.diff(target, candidate) if compare is None else scoring.diff(target, candidate, native=False)
     if verdict is not None:
         return scoring.DiffResult(0 if verdict else max(1, diff.score), diff.max_score, diff.rows, verdict)
     return diff
@@ -1221,6 +1221,25 @@ class Network:
             if result is not None:
                 result.effective_settings = {'compiler':cfg['compiler'], 'effective_command':list(invocation.cmd),
                                              'language':'c', 'settings_source':'compile invocation snapshot (batched)'}
+        return results
+
+    def _compile_parallel_batch(self, proj, header: str, sources: list[str], fn, *, max_concurrency: int | None = None):
+        """Compile several candidates of `fn` in parallel via the Rust candidate runner, or None to fall back."""
+        if '_compile' in getattr(self, '__dict__', {}):
+            return None
+        from .compiler import compile_sources_batch
+        cfg, invocation = Network._invocation(proj, fn)
+        try:
+            results = compile_sources_batch(invocation, header, sources, max_concurrency=max_concurrency)
+        except OSError:
+            return None
+        if results is None:
+            return None
+        for result in results:
+            if result is not None:
+                result.effective_settings = {'compiler': cfg['compiler'], 'effective_command': list(invocation.cmd),
+                                             'language': getattr(result, 'language', 'unknown'),
+                                             'settings_source': 'compile invocation snapshot (parallel batch)'}
         return results
 
     @staticmethod

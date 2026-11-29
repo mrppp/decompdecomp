@@ -110,6 +110,35 @@
   occupant. Rebuildable exports retain separate ROM placements and scoped symbols for overlapping banks.
   Strong, unambiguous self-call evidence also corrects inferred code placed over a sibling bank.
   Byte-matched emulator RAM ranges refine smaller inferred banks when their local calls corroborate the mapping.
+  An inferred KSEG0 address beyond the console's maximum RAM can be corrected from a unique observed placement
+  when two independently closed internal callees agree; conflicting observations still stay for review.
+  A contiguous observed bank can carry that mapping into a neighbouring fragment when two closed entries
+  there are called by the independently verified predecessor and no call supports its former placement.
+  Existing projects can also add verified functions in independently corroborated overlapping banks: the search stages the
+  affected scopes together and retains them only if the old functions and new bodies split exactly.
+  Disjoint observed fragments that overlap the same existing bank share its exclusive scope.
+  Named, loader-consumed directories also bound shared-slot banks; independently closed code is recovered
+  inside each bank, while banks without proven code remain raw and are reported as a coverage gap.
+  Reimport also keeps an unchanged, closed leaf immediately before its previous bank when two distinct
+  functions in that same bank call it and staged splitting preserves all existing entries.
+  The search also recovers an exact, complete SDK body immediately before a function when its neighbouring
+  functions establish the same mapping, including routines whose first instruction precedes their stack frame.
+  It can recover a closed body in a data subsegment when an existing function on the same mapping calls it,
+  preserving the surrounding data and staging the new split alongside every existing function.
+  Short-lived code loaded from an unowned data tail at a different address can also be recovered when a closed
+  caller and two distinct closed callees coexist byte for byte in two snapshots, with no competing mapping.
+  Initial imports use the same check before the final split, after a private preliminary split proves the tail
+  has no existing functions to displace.
+- Planned: finish auditing address-based consumers for overlapping ROM banks. Function briefs, caller
+  evidence, class and struct inference, matched-neighbour hints and polish evidence select the caller's bank;
+  the conservative global index is retained for operations that must detect every possible reference.
+  The global class list omits ambiguous bank-only classes; ask by function name to inspect one bank.
+- Done: the N64 missed-function search can recover a verified body inside a handwritten boot
+  assembly unit while keeping the surrounding assembly. Planned: apply the same verified
+  recovery automatically during the initial import.
+- Done: MIPS project reports and judges expose a global untyped `func_` entry hidden inside another
+  symbol when both sides of the split have independently closed control flow and their addresses agree.
+  The original target object stays untouched. Other untyped entries still need boundary evidence.
 - Done: N64 imports map audited inline data spans separately from executable text when their
   full surrounding fingerprints match. This prevents constants and alignment words from cutting
   otherwise closed function bodies.
@@ -117,6 +146,28 @@
   text/data member boundaries. Rebuildable exports check the linked bytes against those members
   before retaining the cartridge's original gzip encoding. Audited embedded tables use full-span
   fingerprints to keep their bytes out of the function inventory.
+- Done: N64 imports recover boot code decoded in place by a verified backwards byte-XOR loop.
+  The cartridge mapping and complete loop determine its bounds, and export rechecks every decoded byte.
+- Done: N64 imports recover audited adaptive-Huffman boot programs when both their loaders and
+  decoded text match their full fingerprints, retaining separately loaded raw banks. Exports
+  verify the decoded programs before keeping the original compressed cartridge; other loader
+  variants still need their own evidence.
+- Done: N64 imports recover an audited CRC-checked RNX boot page chain and keep its data prefix
+  separate from executable text. Exports verify the decoded image against the cartridge pages.
+- Done: N64 imports recover audited byte-run and backreference programs when the loader,
+  mappings and complete decoded images agree, including a program observed at two addresses;
+  exports check the decoded bytes against the cartridge.
+- Done: N64 imports recover audited chunked bitstream boot programs and runtime-confirmed overlapping banks,
+  preserving data prefixes and checking decoded bytes when exporting. Each supported loader build is checked against its own
+  directory, decoded image and observed text. Other loader variants need separate evidence.
+- Done: N64 imports recover boot programs stored in loader-referenced ERZ pages, checking each
+  page's RNC checksum and the loader's destination and call. Exports verify the linked program
+  against the decoded pages before retaining the original cartridge encoding.
+- Done: N64 imports scan separately decompressed code blocks independently and leave the
+  artificial padding between them as raw bytes, so inferred code ranges do not join different blocks.
+  A uniquely supported linked address is recovered when at least eight independently called bodies
+  close on that mapping; a fragment without its own closed target retains its prior placement.
+  Planned: review blocks whose mappings are ambiguous or exceed the bounded evidence search.
 - Done: N64 imports recover a whole gap between two code segments that share a mapping
   when the game's data stores the gap's start as a pointer and the gap is one balanced
   frame (a racing game's command handlers, 3.5 and 8 KB, called only through a table).
@@ -133,10 +184,18 @@
   running (`PORT_ENTRIES`, the project's `runtime-entries.txt`), Play says which no function
   starts, and the next import takes them as entries, opening a gap between two overlays
   under the mapping of the code before it (two more on that game).
+  Alignment-based gap mappings need a unique best offset and at least two calls not already explained by a
+  mapped bank; ties and calls that might target an existing overlay remain for review.
+  A runtime-observed bank can count its first entry as an internal call when that entry is a complete called leaf,
+  even when it has no stack frame; the other mapping and overlap checks still apply.
   A project that exists gains them without a reimport: Code coverage review's **Add missed
   functions** (`find_missed_functions`, the console's `missed_functions`) runs the same
   search on the project's own splat config and adds what it finds as open functions and
   code segments, its matches, attempts and notes as they were (that game's project: 18).
+  Initial N64 imports also repeat this verified search and final disassembly until no further bodies survive the
+  final boundary checks; a conflicting or failed re-split leaves the previous import split intact.
+  Concurrent status and source updates are retained; changed original bytes, symbols or mappings
+  still cause the staged search to stop without overwriting the newer work.
   Planned: the same for the other MIPS consoles' splits (PS1, PS2), runtime entries that
   fall inside a listed function as split evidence (`automatic_boundaries`), the browser
   build's entries, and a body that tail-jumps into the next function in its gap.
@@ -148,21 +207,37 @@
   different. It checks breakpoints in bounded pages and records execution only when the captured RAM at that
   breakpoint still matches the complete body. Completed checks survive Stop and are reused only for the same
   original image, analysis image and project layout. A captured return address that points to a direct call
-  to the entry is stronger review evidence, but need not be the last edge taken. Neither a RAM copy nor a sampled execution
-  authorizes an import or proves all game states were covered. **Add missed functions** follows these calls to a fixed point and can recover
+  to the entry, or an indirect call with a no-op delay slot and a captured target register equal to the entry,
+  is stronger review evidence, but need not be the last edge taken. Full scans also review plausible instructions
+  scheduled before a frame; only the address actually called can become a recovery. Neither a RAM copy nor sampled execution
+  alone proves all game states were covered. **Add missed functions** can use an unreviewed or confirmed current audit's exact
+  execution capture and verified call target when the complete framed or leaf body also closes at that runtime mapping; it stages the
+  result and retains only scopes and functions whose split preserves the existing project. Initial imports have no saved
+  audit yet; collecting equivalent execution evidence during import remains planned. **Add missed functions** follows calls to a fixed point and can recover
   uniquely mapped scoped bodies after a temporary export split preserves existing project entries and each new body;
   their overlay scopes and existing symbols are retained. Conflicting groups are subdivided; a stopped search
   retains its verified groups and rechecks them on resume. The cartridge split is checked separately from appended
   relocatable analysis banks, whose records remain intact. Games with unverified mappings remain for review.
-  Planned: equivalent runtime adapters for the other consoles and project-mode targets.
+  Planned: equivalent runtime adapters for the other consoles and project-mode targets; trace virtual TLB
+  addresses in paged N64 programs when runtime observations currently expose only physical RAM.
+
+- ROM Explorer can replay a user-supplied controller sequence on the N64 reference emulator to observe assets
+  in a later scene. Planned: equivalent controller-guided asset observation for other consoles when their
+  reference emulators and original-image adapters can provide verified runtime snapshots.
 
 - Full MIPS coverage scans trace indirect calls in every detected function, with a bounded search per function.
   Completed groups are checkpointed against the image, layout and tracing implementation, so Stop and resume do
-  not discard earlier callback evidence. A function that exceeds its own bound is still reported as incomplete.
+  not discard earlier callback evidence. Branches inside their own function no longer generate spurious candidates
+  under unrelated overlay mappings; calls and transfers outside the function remain reviewable. A function that
+  exceeds its own bound is still reported as incomplete.
 
 - N64 imports also recognize cartridge tables of headerless, chunked MIO0 executables whose back-references can
   reach earlier chunks. A decoded program is included only when a called entry and a long prefix match the game's
   observed RAM; its analysis image is reconstructed from the original cartridge again during export verification.
+  Standard MIO0 streams and aligned raw DEFLATE streams are also recovered when three called targets and 64 KiB
+  of loaded bytes agree with one unambiguous cartridge stream. Code that is never observed running can still be missing.
+  An audited ring-buffer loader also supplies its source and destination; its decoded program must match a called
+  entry and 64 KiB of runtime memory before import, and export decodes the original cartridge stream again.
   Existing projects need a saved-project restore or another supported migration to use the expanded image.
 
 - Saved projects retain fingerprints for post-import discoveries and re-run verified discovery before applying
@@ -196,6 +271,10 @@
   distinct direct calls strongly agree with an established later load mapping.
   Explicit data/BSS, competing mappings and uncertain boundaries are left unchanged.
   Existing projects need a reviewed reimport; running projects are not rewritten.
+
+- Done: N64 imports recover loader-indexed compressed code pages mapped through a
+  TLB, together with their separately loaded data, when the loader and every page
+  agree. Rebuilds verify the decoded image against the original cartridge.
 
 - Done: saved-match recovery eligibility scans use the current database without
   triggering implicit progress-folder exports on every project/fork lookup. Explicit
@@ -463,6 +542,10 @@ completes parents truncated to a one/two-instruction prologue. Existing projects
 explicit reimport; ambiguous mappings, indirect flow, kernel stubs and other processors or
 project builds retain review/adapters rather than guessed ownership.
 
+ROM exports rejudge a matched MIPS return that shares its delay slot with the next detected
+entry, then emit the shared instruction once. Each matched C function remains independently
+checked against the original image; other overlapping layouts still need review.
+
 Implemented: possible start-boundary suggestions (`app/start_boundaries.py`): a leading word that looks like alignment padding or a dead word is suggested as "start +4" in the brief and Review function boundaries.
 
 Implemented: automatic start and end fixes the bytes prove (`app/entry_fixes.py` decides, `boundary_repairs.apply_entry_fixes` applies): stray words before a function's real entry (another function's leftovers: delay filler, a frame given back and taken again, `break 7`, `j self`, a callback's `lui`/`addiu`) are archived as padding and the real entry becomes the function; a function swallowed after a loop that never returns is split off; a value the stray words compute and lose, an empty function with another's words after it, a function cut where its first part branches into the rest (joined), a retained tail a person's adjustment left for review that other code points at (kept), and functions set aside only by their shape (no verdict) are fixed too. Applied on import (before drafts) and Check again through the same guarded preview/commit as a person's repair, each labelled automatic in Repair history with undo; an undone fix is never applied again; matched functions are never changed and the matches that refer into a changed extent are rebuilt first; a checkbox in Review function boundaries (the project setting `automatic_boundary_fixes`) turns it off, and Apply safe fixes there applies them on request. On an N64 game 41 fixes go in (every known problem but the TLB routine a person must decide); over 41,251 matched functions of 93 N64 games none is flagged. Planned: run it on a PS1, PS2 and PSP game (the shared MIPS path reaches them, but no game or demo build was available to check it), carry the old row's saved C to the new entry (5 of 23 trimmed functions on an N64 game matched with it at once), the same rules for other processors, and project mode (objdiff units have no image-wide layout to cut; `split_source` would carry it).
@@ -548,6 +631,9 @@ merged scheduler target into dispatch, cleanup, and interrupt-mask entries befor
 Implemented: N64 ROM imports name and set aside exact libultra matrix conversion, cache maintenance,
 and scheduler queue-pop assembly variants as SDK code before agents can claim them. The Deep Permuter also
 checks existing local ROM projects for these signatures before searching C candidates.
+The exact whole-cache writeback routine also recognises a build that uses a different scratch register.
+Six short or relocated 64-bit conversion helpers are also identified in their verified original and expanded
+images; their complete linked bodies and constant data were checked against the pinned SDK source build.
 
 Implemented: N64 ROM imports recognise an exact low-word-first 64-bit multiply helper and set it aside
 before agents can claim it. Fresh imports name a unique unnamed copy `mul64_low_first`.
@@ -810,6 +896,24 @@ on Apple Silicon; physical Intel Mac and retail-game checks remain planned.
 - Resident N64 directory copy loops now establish overlay ROM bounds and instruction-cache
   ranges. Banks that reuse a RAM range keep separate symbols and function boundaries.
 
+## ROM-backed public imports
+
+An imported public project without a matching build can use an existing exported ROM analysis as a local workspace. The selected game's SHA-1 must match the export's image directly; compressed analysis images are not supported yet. The public checkout stays separate and new matches remain in the local analysis. The N64 class and struct readers do not yet read these generated reference objects. A whole-game rebuild with those matches, portable save and reimport, and the remaining project features have not yet been verified for this workspace. Add those capabilities and audit the feature table on a real project before claiming them as supported. Setup retains and validates copied files across interruption and preserves the prepared workspace before measurement. Resuming target preparation and measurement still repeats those phases; add durable checkpoints for them.
+
+
+These workspaces use the project engine with the ROM judge, so the ordinary public-decomp column below is not evidence that every feature has been checked here. An N64 scratch copy was used for the checks marked below; other MIPS platforms still need the same audit. A — is work to implement or verify before claiming support.
+
+| ROM-backed public import feature | Status |
+| :-- | :-- |
+| Original image and function verification; claims, briefs, compile and match, machine drafts, Autopilot, header-aware redraft | ✓ N64 scratch copy |
+| SDK assembly set aside, local fingerprints and twins pass, cross-game lookup, project map and re-measure | ✓ N64 scratch copy; cross-game match still needs a donor check |
+| Drafting C++ methods, class recovery, struct layouts and debug-symbol briefs | — class and struct readers need the reference image adapter; audit methods and debug symbols |
+| Compiler ranges, suggestions, survey and flag search | — expose and test the reference profiles through the project compiler tools |
+| Joining and splitting code, assembly and agent verdicts, Check again, boundary reports | — audit each path against reference-backed units |
+| Cross-game and regional matches, shared knowledge, permuter and polishing | — exercise actual matches and confirm the reference judge protects them |
+| Names, saves and reopen, reimport, rebuildable export and rooms | — implement missing integration and verify the resulting project preserves matches |
+| Setup progress | — retain reference preparation across interruption and resume verification without repeating completed checks |
+
 ## What works where
 
 Polishing can ask helpers to check 64-bit PC compilation and repair casts between pointers and 32-bit integers.
@@ -824,6 +928,7 @@ folder, `src/decompnet/consoles/<id>/`; a new console adds a column (CONTRIBUTIN
 | :-- | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: |
 | Closest attempt under another compiler profile kept for the next worker | ✓ ROM | ✓ ROM | ✓ ROM | ✓ ROM | — project build owns the compiler | ✓ ROM | ✓ ROM | ✓ per-file compiler | ✓ per-file compiler and flags | ✓ as PC | ✓ per-file compiler | — build owns the compiler |
 | Loader/buffer tracing, named contracts and small wrappers | ✓ MIPS / named PI DMA | ✓ MIPS static | ✓ MIPS EE EABI | — | — | ✓ shared MIPS reader | — | — original image adapter | — original image adapter | — | — original image adapter | — original image adapter |
+| Controller-guided later-scene asset observation | ✓ N64 reference emulator | — | — | — | — | — | — | — | — | — | — | ✓ N64 forks with their game image |
 | Automatic texture banks (CI4/CI8, mixed CI8 palettes, RGBA32, RGBA16 mipmaps, RNC 1/2 and byte-sum RNC banks, named four-block banks, embedded ZIP packs, textures loaded by uncompressed display lists, emulator-observed display-list textures with uniquely matched ROM pixels, I64 images in a chunked-RNC filesystem, model textures in a deflated asset table, UVTX files in a UV FORM filesystem, a texture table of back-reference-packed textures with inferred widths, display-list textures and sprites in a table of relocatable VPK0 files, image packs and model bitmaps in a party-game series' main filesystem, FLA2-packed texture banks, zlib RGBA members with stored dimensions, named textures in Iain block archives, RDP textures in paired ROM resource directories; a fork's own splat image segments, JSON asset lists and sno texture sheets) | ✓ ROM | — native formats planned | — native formats planned | — | — | — native formats planned | — | — image adapter | — image adapter | — | — image adapter | ✓ forks with the game file (N64 checked) |
 | Audio browser, filters, sortable samples and explicit WAV preparation | ✓ ROM | ✓ ROM | ✓ ROM | — | — | ✓ ROM | — | — original image adapter | — original image adapter | — | — original image adapter | — original image adapter |
 | Indexed dialogue scripts with scene and speaker browsing, verified voice playback and related cutscene scripts | ✓ ROM | — | — | — | — | — | — | — | — | — | — | — |
@@ -872,7 +977,7 @@ folder, `src/decompnet/consoles/<id>/`; a new console adds a column (CONTRIBUTIN
 | Compile-tested draft refresh and saved diagnostics | ✓ | ✓ | ✓ | — | — | ✓ | — | ✓ m2c | ✓ Ghidra | — | — draft generator planned | ✓ supported draft generators |
 | Initial callback, forwarded-argument and overlapping-frame recovery | ✓ bounded MIPS | ✓ bounded MIPS | ✓ bounded MIPS | — | — | ✓ bounded MIPS | — | — processor reader planned | — processor reader planned | — | — processor reader planned | ✓ MIPS C; other readers planned |
 | Autopilot: free matches from drafts | ✓ | ✓ | ✓ | twins only | — | ✓ | ✓ (demo: 34 matches) | ✓ | ✓ exact drafts of tiny shapes (32-bit); Ghidra's made compilable | ✓ as PC | twins only (no drafts yet) | — |
-| Drafts follow the header (and, in ROM mode, matched callees' own prototypes), made in the background; `redraft` | ✓ | ✓ | ✓ | — | — | ✓ | ✓ (m2c and `redraft`) | — | ✓ Ghidra's | ✓ Ghidra's | — | — |
+| Drafts follow the header (and, in ROM mode, matched callees' own prototypes), made in the background; `redraft` | ✓ | ✓ | ✓ | — | — | ✓ | ✓ (m2c and `redraft`) | — | ✓ Ghidra's | ✓ Ghidra's | — | ✓ ROM-backed MIPS; — other public builds |
 | C++ methods drafted as `Class::method` | ✓ | ✓ | ✓ | — | — | ✓ | — | — | ✓ (RTTI, and classes from the vtables constructors store) | ✓ (RTTI, vtables) | — | — |
 | Twins: free matches from identical code | ✓ | ✓ | ✓ | ✓ | — | ✓ | ✓ (ran; no pairs in demo) | ✓ | ✓ | ✓ | ✓ | ✓ |
 | Resumable source/profile queue and explicit assembly reconsideration | ✓ ROM | ✓ ROM | ✓ ROM | — | — | ✓ ROM | — | — owned-build adapter planned | — owned-build adapter planned | — | — owned-build adapter planned | — owned-build adapter planned |
@@ -905,6 +1010,7 @@ folder, `src/decompnet/consoles/<id>/`; a new console adds a column (CONTRIBUTIN
 | Derived incomplete state / raw coverage / completion audit | ✓ | ✓ | ✓ (scalar decoder) | — | — | ✓ | — | — | — | — | — | — |
 | Read-only gap/pointer/interior audit / incomplete-target warnings | ✓ | ✓ | ✓ (scalar decoder) | — | — | ✓ | — | — | — | — | — | — |
 | Runtime corroboration of scoped coverage leads | ✓ N64 ROM, sampled | — runtime adapter | — runtime adapter | — runtime adapter | — | — runtime adapter | — runtime adapter | — runtime adapter | — runtime adapter | — runtime adapter | — runtime adapter | — runtime adapter |
+| Recover closed, directly called execution-backed audit entries | ✓ N64 ROM, staged | — runtime adapter | — runtime adapter | — runtime adapter | — project adapter | — runtime adapter | — runtime adapter | — project adapter | — project adapter | — runtime adapter | — project adapter | — project adapter |
 | Guarded jump-table / local callback-consumer audit (scalar MIPS ROM) | ✓ | ✓ | ✓ | — | — | ✓ | — | — | — | — | — | — |
 | Saved code-audit decisions and evidence (local) | ✓ | ✓ | ✓ | — | — | ✓ | — | — | — | — | — | — |
 | Called whole-gap recovery (conservative import rule) | ✓ | — | — | — | — | — | — | — | — | — | — | — |
@@ -923,7 +1029,7 @@ folder, `src/decompnet/consoles/<id>/`; a new console adds a column (CONTRIBUTIN
 | Verified cleanup of rare compiler profiles | ✓ ROM mode | ✓ ROM mode | ✓ ROM mode | — | — | ✓ ROM mode | — | — | — | — | — | — |
 | Deep Permuter detects a near-match's compiler (`profile_detection`: its saved C under every installed profile, matched neighbours, the compiler map, code habits; told and tried first) | ✓ demo; copies of three real games | ✓ shared ROM path, unchecked | ✓ shared ROM path, unchecked | ✓ judge and neighbours, unchecked (code habits: MIPS only) | — | ✓ shared ROM path, unchecked | — | — per-file compilers: planned | — per-file compilers: planned | — per-file compilers: planned | — per-file compilers: planned | — the project's build |
 | Profile probe: the few per-function profiles an open function's target points to (`-mfp32`, `-G8`, SN 2.7.2's builds, the 0001 + 0004-assembler pack for any `ldc1` target, KMC for libultra, the profile most matched neighbours use, the project's most used per-function profiles, `-fforce-addr` for a target that reads offsets off a held symbol address), and every other -O level of the function's compiler (for the saved C and the machine draft, a clearly closer level then repaired by the Deep Permuter), judged once per saved C by the Deep Permuter and the autopilot's saved-source pass, an exact pair applied for that function only (`profile_probe`) | ✓ demo; the rules from ~1,000 hand matches of one SN 2.8.1 game | ✓ flag and neighbour rules (`-G`), unchecked | ✓ flag and neighbour rules (`-G`), unchecked | ✓ flag and neighbour rules, unchecked | — | ✓ flag and neighbour rules, unchecked | ✓ -O levels and neighbour rules, unchecked | — per-file compilers: planned | — per-file compilers: planned | — per-file compilers: planned | — per-file compilers: planned | — the project's build |
-| Drafts under other profiles: after the background drafts, each open function's stored draft, a fresh draft and its saved C judged under the profiles the project's matched functions use (and the other `-mfp` flag where the target's float registers point to it), an exact pair applied for that function only, the closest kept as its closest attempt (`profile_drafts`) | ✓ demo, `-mfp32`/`-mfp64` variants | ✓ shared ROM path, unchecked (no demo compiler here) | ✓ shared ROM path, unchecked | — no machine drafts: m2c can't read its code | — the project's build | ✓ shared ROM path, unchecked | ✓ shared ROM path, unchecked | — per-file compilers: planned | — per-file compilers: planned | — per-file compilers: planned | — per-file compilers: planned | — the project's build |
+| Drafts under other profiles: after the background drafts, each open function's stored draft, a fresh draft and its saved C judged under the profiles the project's matched functions use, the most used and its matched neighbours' (and the other `-mfp` flag where the target's float registers point to it), an exact pair applied for that function only, the closest kept as its closest attempt (`profile_drafts`) | ✓ demo, `-mfp32`/`-mfp64` variants | ✓ shared ROM path, unchecked (no demo compiler here) | ✓ shared ROM path, unchecked | — no machine drafts: m2c can't read its code | — the project's build | ✓ shared ROM path, unchecked | ✓ shared ROM path, unchecked | — per-file compilers: planned | — per-file compilers: planned | — per-file compilers: planned | — per-file compilers: planned | — the project's build |
 | Repair rules learnt from the Deep Permuter's matches (`mined_rules`): a statement-sized change that made two different matches becomes a rule, tried first on other functions (C only) | ✓ unit tests; extraction measured on saved matches | ✓ shared, unchecked | ✓ shared, unchecked | ✓ shared, unchecked | ✓ shared, unchecked | ✓ shared, unchecked | ✓ shared, unchecked | ✓ shared, unchecked | ✓ shared, unchecked | ✓ shared, unchecked | ✓ shared, unchecked | ✓ shared, unchecked |
 | Flag search (`search_flags`) | ✓ | ✓ | ✓ | ✓ | — | ✓ | — | — (the project's flags only) | per source file (/Oy- on 32-bit, /O1, /Ob1) | per source file | — (the project's flags only) | the project's build |
 | Compiler map and the judge's survey | ✓ | ✓ | ✓ | — | — | ✓ | — | ✓ from scratch: per source file (its own compilers, nearest first); else the project's build | ✓ per source file, Rich header | the XDK build's compiler (no Rich header: one per game) | ✓ from scratch: per source file (its own compilers, nearest first); else the project's build | — |
