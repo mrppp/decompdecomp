@@ -472,7 +472,7 @@ def apply(net, slug, name, action, revision, image_hash, end=None, note='', log=
         return result
 
 
-def _commit(net, proj, plan, name, action, revision, image_hash, note, automatic=False):
+def _commit(net, proj, plan, name, action, revision, image_hash, note, automatic=False, preferred_entries=None):
     """Save one previewed decision with its undo record; matches were reverified by the caller. `automatic`: an
     entry fix the importer applied (entry_fixes), labelled so in Repair history and never applied again once undone."""
     rows=plan['pieces'];head=rows[0];old={str(p['id']):_pack(p) for p in rows}
@@ -520,22 +520,31 @@ def _commit(net, proj, plan, name, action, revision, image_hash, note, automatic
                     cuts=[('entry' if entry else 'tail',plan['end'],offset,head['size']-offset)]
                 for kind,at,piece_offset,piece_size in cuts:
                     tailname={'entry':'func_','padding':'pad_','tail':'boundary_tail_'}[kind]+format(at,'08X')
+                    tailraw=head['target'][piece_offset:piece_offset+piece_size]
+                    preferred=(preferred_entries or {}).get((head['rom_offset']+piece_offset,at,piece_size,tailraw)) if kind=='entry' else None
+                    existing_symbol=None;use_preferred=False
+                    if preferred:
+                        existing_symbol=db.execute('SELECT address,size,kind FROM symbols WHERE project_id=? AND name=?',(proj['id'],preferred)).fetchone()
+                        occupied=db.execute('SELECT 1 FROM functions WHERE project_id=? AND name=?',(proj['id'],preferred)).fetchone()
+                        if not occupied and (not existing_symbol or (existing_symbol['address'],existing_symbol['size'],existing_symbol['kind'])==(at,piece_size,'func')):
+                            tailname=preferred;use_preferred=True
+                        else:existing_symbol=None
                     taken=lambda candidate:(db.execute('SELECT 1 FROM functions WHERE project_id=? AND name=?',(proj['id'],candidate)).fetchone()
                                             or db.execute('SELECT 1 FROM symbols WHERE project_id=? AND name=?',(proj['id'],candidate)).fetchone())
-                    if taken(tailname):tailname+='_'+format(time.time_ns(),'x')
+                    if not use_preferred and taken(tailname):tailname+='_'+format(time.time_ns(),'x')
                     tailmeta=json.dumps({'boundary_split_from':head['name'],'boundary_decision':meta['boundary_decision']} if kind=='entry' else
                                         {'boundary_split_from':head['name'],'boundary_decision':meta['boundary_decision'],'gone':True,
                                          'boundary_classification':'padding'} if kind=='padding' else
                                         {'boundary_tail_review':'Retained tail from a reviewed boundary adjustment; confirm its entry point before agent work.'})
-                    tailraw=head['target'][piece_offset:piece_offset+piece_size]
                     tailtarget,tailasm,tailcount=_rebuilt(net,proj,tailname,at,head['rom_offset']+piece_offset,head['unit'],tailraw,carried)
                     fid=db.execute("INSERT INTO functions(project_id,name,vram,rom_offset,size,n_insns,target,relocs,asm,unit,meta) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                         (proj['id'],tailname,at,head['rom_offset']+piece_offset,len(tailraw),tailcount,tailtarget.code,json.dumps(tailtarget.to_json()),tailasm,head['unit'],tailmeta)).lastrowid
                     created.append(fid)
                     if kind=='entry':
                         # A real entry is a function symbol, so references to it read by name like any other.
-                        db.execute('INSERT INTO symbols(project_id,name,address,size,kind) VALUES(?,?,?,?,?)',(proj['id'],tailname,at,len(tailraw),'func'))
-                        created_symbols.append(tailname)
+                        if not existing_symbol:
+                            db.execute('INSERT INTO symbols(project_id,name,address,size,kind) VALUES(?,?,?,?,?)',(proj['id'],tailname,at,len(tailraw),'func'))
+                            created_symbols.append(tailname)
         after={str(p['id']):_pack(dict(db.execute('SELECT * FROM functions WHERE id=?',(p['id'],)).fetchone())) for p in rows}
         for fid in created:after[str(fid)]=_pack(dict(db.execute('SELECT * FROM functions WHERE id=?',(fid,)).fetchone()))
         history={'evidence':note[:4000],'function':name,'action':action,'time':time.time(),'before':old,'after':after,'created':created,'symbols':symbols,
@@ -705,6 +714,17 @@ def _safe(net, proj, console, plan, calls, context=None):
         if plan['action']!='delay_slot' and not any(piece['target'] or b''):return None
         first=int.from_bytes((piece['target'] or b'')[:4],order)
         if len(piece['target'] or b'')>4 and first&0xFFFF8000==0x27BD8000:return None  # addiu $sp,$sp,-N
+        joint = piece['vram']-head['vram']
+        if (plan['action']=='join_previous' and joint >= 8
+                and int.from_bytes(plan['raw'][joint-8:joint-4],order)==0x03e00008):
+            # A return and its delay slot do not fall through. Only a direct
+            # branch around that return can establish that the later piece is
+            # still part of this body; otherwise it may be data or an entry.
+            from ..arch.mips_references import references
+
+            if not any(kind == 'branch' and piece['vram'] <= target < piece['vram']+len(piece['target'] or b'')
+                       for target,_,kind in references(plan['raw'],0,joint,head['vram'],big_endian=proj['big_endian'])):
+                return None
         # The code before the joint ends with a call and its delay slot: a call that never returns, so what
         # follows is likely its own function, unless it is plainly this function's ending.
         before=plan['raw'][piece['vram']-head['vram']-8:piece['vram']-head['vram']-4]
@@ -872,18 +892,50 @@ def _declined(net, proj):
 
 
 class _Stored:
-    """`address in stored`: whether an aligned word of the image holds it (searched only for the few words a fix
-    would cut off; a set of every word of a 32 MB image would not be)."""
+    """Check aligned image words, using a bounded filter when many queries need it."""
 
-    def __init__(self, image, big_endian):
+    _FILTER_BITS = 1 << 25
+    _FILTER_AFTER = 256
+    _FILTER_MIN_IMAGE = 8 << 20
+
+    def __init__(self, image, big_endian, check=lambda: None):
         self.image, self.big_endian, self.seen = image, big_endian, {}
+        self.check = check
+        self.filter = None
+
+    @classmethod
+    def _slot(cls, value):
+        mixed = ((value ^ (value >> 16)) * 0x9e3779b1) & 0xffffffff
+        return (mixed ^ (mixed >> 16)) & (cls._FILTER_BITS-1)
+
+    def _build_filter(self):
+        bits = bytearray(self._FILTER_BITS//8)
+        fmt = '>I' if self.big_endian else '<I'
+        size = len(self.image)//4*4
+        for index, (word,) in enumerate(struct.iter_unpack(fmt, memoryview(self.image)[:size])):
+            if index % 65536 == 0:
+                self.check()
+            slot = self._slot(word)
+            bits[slot >> 3] |= 1 << (slot & 7)
+        self.filter = bits
 
     def __contains__(self, address):
-        if address not in self.seen:self.seen[address]=_pointed_at(self.image,self.big_endian,address)
+        if address not in self.seen:
+            if not 0 <= address <= 0xffffffff:
+                return _pointed_at(self.image, self.big_endian, address)
+            if (self.filter is None and len(self.image) >= self._FILTER_MIN_IMAGE
+                    and len(self.seen) >= self._FILTER_AFTER):
+                self._build_filter()
+            if self.filter is not None:
+                slot = self._slot(address)
+                if not self.filter[slot >> 3] & (1 << (slot & 7)):
+                    self.seen[address] = False
+                    return False
+            self.seen[address]=_pointed_at(self.image,self.big_endian,address)
         return self.seen[address]
 
 
-def entry_findings(net, proj, *, layout=None, mapped=None):
+def entry_findings(net, proj, *, layout=None, mapped=None, check=lambda: None):
     """{name: entry_fixes.Fix} for the project's live functions. Only open functions nobody decided on may be
     fixed automatically, and those set aside by their shape alone (`asm_code` from asm_reason, no verdict): on an N64
     game four such functions were filed as assembly only for the stray words a fix cuts off ("writes $s3 before
@@ -906,7 +958,17 @@ def entry_findings(net, proj, *, layout=None, mapped=None):
         return None
     # Tails a reviewed adjustment kept for review: confirmed when other code points at their first word.
     reviewed={r['name'] for r in live if (m:=json.loads(r['meta'] or '{}')).get('boundary_tail_review') and not m.get('boundary_override')}
-    found=entry_fixes.decide(entries,big_endian=bool(proj['big_endian']),word_at=word_at,stored=_Stored(image,proj['big_endian']),reviewed=reviewed)
+    rom_path = (Path(proj['root']) / net.cfg(proj)['rom']['file']) if mapped is None else None
+    found = entry_fixes.decide_rust(
+        entries,
+        big_endian=bool(proj['big_endian']),
+        rom_path=rom_path,
+        image=image if mapped is not None else None,
+        segments=segments,
+        reviewed=reviewed,
+    )
+    if found is None:
+        found=entry_fixes.decide(entries,big_endian=bool(proj['big_endian']),word_at=word_at,stored=_Stored(image,proj['big_endian'],check),reviewed=reviewed)
     rows={r['name']:r for r in live}
     for name,fix in found.items():
         row=rows[name];meta=json.loads(row['meta'] or '{}')
@@ -917,7 +979,7 @@ def entry_findings(net, proj, *, layout=None, mapped=None):
     return found
 
 
-def apply_entry_fixes(net, slug, log=print):
+def apply_entry_fixes(net, slug, log=print, *, preferred_entries=None):
     """Apply every entry fix the bytes settle (entry_fixes 'auto'), one undoable decision each, labelled automatic in
     Repair history; leave the rest as suggestions. Runs at import (before anything is drafted) and on Check again.
     Matched functions are never changed (the preview refuses them), and the few matches that refer into a changed
@@ -930,7 +992,7 @@ def apply_entry_fixes(net, slug, log=print):
     if proj['arch']!='mips' or not net.is_rom(proj) or not entry_fixes_enabled(net,proj):return {'fixed':[],'suggested':0}
     if slug in net.rooms or net._link(slug) is not None:return {'fixed':[],'suggested':0}  # the host's project decides
     try:
-        return _apply_entry_fixes(net,slug,proj,log)
+        return _apply_entry_fixes(net,slug,proj,log,preferred_entries=preferred_entries)
     finally:
         progress=getattr(net,'progress',None)
         if progress is not None:progress.sync(slug,force=True)
@@ -942,7 +1004,7 @@ def _undo_key(fix):
     return (fix.vram,fix.at if fix.kind in ('trim_start','split_end') else None)
 
 
-def _apply_entry_fixes(net, slug, proj, log):
+def _apply_entry_fixes(net, slug, proj, log, *, preferred_entries=None):
     cancel=getattr(log,'check_cancel',lambda:None);progress=getattr(log,'progress',lambda value:None)
     try:mapped=_image(net,proj)
     except NetworkError:return {'fixed':[],'suggested':0}
@@ -950,7 +1012,7 @@ def _apply_entry_fixes(net, slug, proj, log):
     for _ in range(SAFE_ROUNDS):
         cancel()
         layout=_layout_rows(net,proj)
-        found=entry_findings(net,proj,layout=layout,mapped=mapped)
+        found=entry_findings(net,proj,layout=layout,mapped=mapped,check=cancel)
         suggested=sum(f.confidence!='auto' for f in found.values())
         todo=[f for f in sorted(found.values(),key=lambda f:f.vram) if f.confidence=='auto' and f.name not in failed
               and _undo_key(f) not in declined]
@@ -976,7 +1038,7 @@ def _apply_entry_fixes(net, slug, proj, log):
                 with _lookups(net):
                     if net._function(fix.name,slug)['gone_mark'] is not None:continue
                     plan=preview(net,slug,fix.name,action,fix.at if action in ('trim_start','split_end') else None)
-                    result=_commit(net,proj,plan,fix.name,action,plan['revision'],plan['image'],note,automatic=True)
+                    result=_commit(net,proj,plan,fix.name,action,plan['revision'],plan['image'],note,automatic=True,preferred_entries=preferred_entries)
             except NetworkError as error:
                 # Claimed meanwhile or the layout moved: it stays a suggestion, tried again next time.
                 failed.add(fix.name);log(f'{fix.name}: left for review ({error})');continue

@@ -65,6 +65,9 @@ _LITERALS = (
 
 
 _TABLES = (
+    # A loaded bank starts with a pointer/configuration table before its first frame.
+    ('0000000000000000801f5a1000000000801f4a40801f59fc', 512,
+     'd9efcf8ed247c3b292e3f66a8dd92fde8af05655a762fa0239dc5e0446970595'),
     ('0000000200050007000a000c000f0011', 16384,
      '2b4b0e420eda178e6dd07b52e107f1ba73fed47a2ba607fa8f9705fdbfc99aed'),
     ('017c0197000001000000000e001c002a', 33436,
@@ -273,6 +276,74 @@ def _unentered_call_words(image, ranges):
             yield offsets[0], offsets[0]+4
 
 
+def _unentered_call_fragments(image, ranges):
+    """Exclude a dead call fragment that falsely enters another frame's delay slot."""
+    from ...arch.mips import is_frame
+    from ...arch.mips_code_recovery import called_extent
+    from ...arch.mips_references import references
+
+    candidates = []
+    for lo, hi, base in ranges:
+        for match in re.finditer(rb'\x03\xe0\x00\x08....', image[lo:min(hi, len(image))], re.S):
+            at = lo+match.end()
+            if at%4 or at+16 > min(hi, len(image)):
+                continue
+            call, delay, address_load, frame = struct.unpack_from('>4I', image, at)
+            if (call >> 26 == 3 and delay >> 26 in (8, 9, 12, 13, 14)
+                    and address_load >> 26 == 15 and is_frame(frame)):
+                candidates.append((lo, hi, base, at, call))
+    if not candidates:
+        return
+    calls = {}
+    entries = set()
+    for lo, hi, base in ranges:
+        for target, _, kind in references(image, lo, min(hi, len(image)), base):
+            if kind == 'address':
+                entries.add(target)
+        for at in range(lo, min(hi, len(image))-3, 4):
+            word = int.from_bytes(image[at:at+4], 'big')
+            op, pc = word >> 26, base+at-lo
+            if op in (2, 3):
+                target = ((pc+4)&0xf0000000) | ((word&0x3ffffff)<<2)
+                if op == 3:
+                    calls.setdefault(target, set()).add(at)
+            elif op in (1, 4, 5, 6, 7, 20, 21, 22, 23) or op == 17 and (word >> 21)&31 == 8:
+                delta = word&0xffff
+                target = pc+4+(delta-0x10000 if delta&0x8000 else delta)*4
+            else:
+                continue
+            entries.add(target)
+    for lo, hi, base, at, call in candidates:
+        addr = base+at-lo
+        if (not called_extent(image, at+12, min(hi, len(image)), addr+12, cpu='vr4300')
+                or any(addr+i in entries or (addr+i).to_bytes(4, 'big') in image for i in (0, 4, 8))
+                or any(sum(a <= at+i < b for a, b, _ in ranges) != 1 for i in (0, 4, 8))
+                or any(sum(v <= addr+i < v+b-a for a, b, v in ranges) != 1 for i in (0, 4, 8))):
+            continue
+        target = ((addr+4)&0xf0000000) | ((call&0x3ffffff)<<2)
+        owners = [(a, b, v) for a, b, v in ranges if v <= target < v+b-a]
+        if len(owners) != 1:
+            continue
+        a, b, v = owners[0]
+        target_offset = a+target-v
+        # The apparent callee is a transfer's delay slot inside a closed,
+        # independently called frame. It cannot establish a new entry.
+        if target_offset < a+4:
+            continue
+        previous = int.from_bytes(image[target_offset-4:target_offset], 'big')
+        if previous >> 26 not in (1, 4, 5, 6, 7, 20, 21, 22, 23):
+            continue
+        for start in range(max(a, target_offset-512), target_offset-3, 4):
+            entry = v+start-a
+            if entry not in calls or not is_frame(int.from_bytes(image[start:start+4], 'big')):
+                continue
+            size = called_extent(image, start, min(b, len(image)), entry, cpu='vr4300')
+            if (size and start < target_offset < start+size
+                    and sum(not start <= source < start+size and not at <= source < at+12
+                            for source in calls[entry]) >= 2):
+                yield at, at+12
+                break
+
 def _unentered_invalid_jump_prefixes(image, ranges):
     """A text range can begin with data before an independently closed frame."""
     from ...arch.mips import is_frame
@@ -312,12 +383,88 @@ def _unentered_invalid_jump_prefixes(image, ranges):
     for start in candidates.values():yield start, start+4
 
 
+def _unentered_source_fragments(image, ranges):
+    """Keep unentered source text after a closed return and before a closed frame as data."""
+    from ...arch.mips import is_frame
+    from ...arch.mips_code_recovery import called_extent
+    from ...arch.mips_references import references
+
+    candidates = {}
+    for match in re.finditer(rb'\x03\xe0\x00\x08....', image, re.S):
+        start = match.end()
+        if start % 4:
+            continue
+        end = start
+        while end < min(start+128, len(image)) and (32 <= image[end] < 127 or image[end] in (9, 10, 13)):
+            end += 1
+        end = start + (end-start)//4*4
+        text = image[start:end]
+        if (not 16 <= len(text) <= 128 or b';' not in text or b'\n' not in text
+                or len(re.findall(rb'[A-Za-z_][A-Za-z_0-9]+', text)) < 2 or end+4 > len(image)
+                or not is_frame(int.from_bytes(image[end:end+4], 'big'))):
+            continue
+        owners = [(lo, hi, base) for lo, hi, base in ranges if lo <= start and end <= hi]
+        if len(owners) != 1:
+            continue
+        lo, _, base = owners[0]
+        mapping = base-lo
+        previous = [(a,b,v) for a,b,v in ranges if a <= start-8 and start <= b and v-a == mapping]
+        following = [(a,b,v) for a,b,v in ranges if a <= end and end+4 <= b and v-a == mapping]
+        address = mapping+start
+        if (len(previous) != 1 or len(following) != 1 or not 0 <= address < address+len(text) <= 0x100000000
+                or sum(v < address+len(text) and address < v+stop-begin for begin,stop,v in ranges) != 1
+                or any(value.to_bytes(4, 'big') in image for value in range(address, address+len(text), 4))
+                or not called_extent(image, end, min(following[0][1], end+0x1000), mapping+end, cpu='vr4300')):
+            continue
+        candidates[(start,end)] = address
+    for lo, hi, base in ranges:
+        for target, source, _ in references(image, lo, min(hi, len(image)), base):
+            for (start,end), address in list(candidates.items()):
+                if address <= target < address+end-start and not start <= source < end:
+                    del candidates[start,end]
+    yield from candidates
+
+
+def unentered_rsp_markers(image, ranges):
+    """An unentered no-op follows a closed epilogue immediately before RSP text."""
+    from ...arch.mips_references import references
+    from .rsp_prefix import graphics_spans
+
+    candidates = {}
+    for start, _ in graphics_spans(image):
+        at = start-4
+        if at < 8 or image[at-8:at-4] != bytes.fromhex('03e00008'):
+            continue
+        delay, word = struct.unpack_from('>2I', image, at-4)
+        if (delay >> 16 != 0x27bd or not 0 < delay & 0xffff <= 0x400
+                or word >> 26 or (word >> 21) & 31 or (word >> 11) & 31 or word & 63 not in (0, 2, 3, 56, 58, 59, 60, 62, 63)):
+            continue
+        owners = [(lo, hi, base) for lo, hi, base in ranges if lo <= at < hi]
+        if len(owners) != 1:
+            continue
+        lo, _, base = owners[0]
+        address = base+at-lo
+        if (sum(v <= address < v+hi-lo for lo,hi,v in ranges) != 1
+                or address.to_bytes(4, 'big') in image):
+            continue
+        candidates[address] = at
+    if not candidates:
+        return
+    for lo, hi, base in ranges:
+        for target, _, _ in references(image, lo, min(hi, len(image)), base):
+            candidates.pop(target, None)
+    for at in candidates.values():
+        yield at, at+4
+
+
 def apply(config, image, log=print):
     """Split mapped text subsegments at verified inline data boundaries."""
     code = split.code_ranges(config)
     regions = sorted([*spans(image), *_startup_padding(image, code), *_stack_padding(image, code),
                       *_leading_code_pointer_tables(image, code), *_unentered_call_words(image, code),
-                      *_unentered_invalid_jump_prefixes(image, code)])
+                      *_unentered_invalid_jump_prefixes(image, code), *_unentered_call_fragments(image, code),
+                      *unentered_rsp_markers(image, code),
+                      *_unentered_source_fragments(image, code)])
     if not regions:
         return
     ranges = {start: end for start, end, _ in code}

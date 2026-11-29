@@ -278,6 +278,46 @@ def test_a_function_cut_where_its_first_part_branches_into_the_rest_is_joined():
     assert 'b' not in ef.decide([prev, a, framed])
 
 
+def test_unentered_fallthrough_epilogue_is_joined():
+    start = 0x80001000
+    first = [addiu(SP, SP, -0x18), sw(S0, SP, 0x10), sw(RA, SP, 0x14),
+             jal(0x80023D58), NOP, lw(RA, SP, 0x14)]
+    rest = [lw(S0, SP, 0x10), addiu(SP, SP, 0x18), JR_RA, NOP]
+    head = entry('head', start, first)
+    tail = entry('tail', start + 4 * len(first), rest)
+    fix = ef.decide([head, tail])['tail']
+    assert (fix.kind, fix.at, fix.confidence) == ('join_previous', start, 'auto')
+    caller = entry('caller', 0x80002000, [JR_RA, NOP], pointer_to(tail.vram))
+    assert 'tail' not in ef.decide([head, tail, caller]) or ef.decide([head, tail, caller])['tail'].kind != 'join_previous'
+    assert 'tail' not in ef.decide([head, tail], stored={tail.vram}) or ef.decide([head, tail], stored={tail.vram})['tail'].kind != 'join_previous'
+    wrong = entry('tail', tail.vram, [lw(S0, SP, 0x0c), *rest[1:]])
+    assert 'tail' not in ef.decide([head, wrong]) or ef.decide([head, wrong])['tail'].kind != 'join_previous'
+
+
+def test_fallthrough_only_searches_stored_addresses_after_shape_checks():
+    class Stored:
+        def __init__(self):
+            self.queries = []
+
+        def __contains__(self, address):
+            self.queries.append(address)
+            return False
+
+    start = 0x80001000
+    head = entry('head', start, [JR_RA, NOP])
+    tail = entry('tail', start+8, body())
+    stored = Stored()
+    assert ef._fallthrough_epilogue(head, tail, {}, set(), {}, stored, True) is None
+    assert stored.queries == []
+
+    first = [addiu(SP, SP, -0x18), sw(S0, SP, 0x10), sw(RA, SP, 0x14),
+             jal(0x80023D58), NOP, lw(RA, SP, 0x14)]
+    head = entry('head', start, first)
+    tail = entry('tail', start+len(first)*4, [lw(S0, SP, 0x10), addiu(SP, SP, 0x18), JR_RA, NOP])
+    assert ef._fallthrough_epilogue(head, tail, {}, set(), {}, stored, True).kind == 'join_previous'
+    assert stored.queries == list(range(tail.vram, tail.vram+len(tail.code), 4))
+
+
 def test_called_frame_shared_with_previous_return_delay_slot_joins_continuation():
     start = 0x80001000
     head = entry('head', start, [addiu(SP, SP, -0x18)])
@@ -293,3 +333,46 @@ def test_called_frame_shared_with_previous_return_delay_slot_joins_continuation(
     assert 'tail' not in ef.decide([head, tail, caller, extra], word_at=prior)
     wrong = entry('tail', start+4, body()[1:-1]+[addiu(SP, SP, 0x20)])
     assert 'tail' not in ef.decide([head, wrong, caller], word_at=prior)
+
+
+def test_shared_frame_accepts_later_ra_save_before_first_transfer():
+    start = 0x80001000
+    head = entry('head', start, [addiu(SP, SP, -0x38)])
+    words = [sw(S0, SP, 0x10), move(S0, A1), sw(S1, SP, 0x14), sw(RA, SP, 0x34),
+             jal(0x80023D58), NOP, lw(RA, SP, 0x34), JR_RA, addiu(SP, SP, 0x38)]
+    caller = entry('caller', 0x80002000, [jal(start), NOP, JR_RA, NOP], [(0, 4, start)])
+    prior = lambda at: JR_RA if at == start-4 else None
+    tail = entry('tail', start+4, words)
+    fix = ef.decide([head, tail, caller], word_at=prior)['tail']
+    assert (fix.kind, fix.at, fix.confidence) == ('join_previous', start, 'auto')
+    late = entry('tail', start+4, [words[0], jal(0x80023D58), NOP, *words[2:]])
+    assert 'tail' not in ef.decide([head, late, caller], word_at=prior)
+    wrong_slot = entry('tail', start+4, words[:-3]+[lw(RA, SP, 0x30), *words[-2:]])
+    assert 'tail' not in ef.decide([head, wrong_slot, caller], word_at=prior)
+    local_jump = words[:4] + [j(start+28), NOP] + words[6:]
+    tail = entry('tail', start+4, local_jump, [(16, 4, start+28)])
+    assert ef.decide([head, tail, caller], word_at=prior)['tail'].kind == 'join_previous'
+    outside = entry('outside', 0x80003000, [j(start+28), NOP, JR_RA, NOP], [(0, 4, start+28)])
+    assert 'tail' not in ef.decide([head, tail, caller, outside], word_at=prior)
+
+
+def test_decide_rust_parity(monkeypatch):
+    from decompnet.app import mcp_gateway
+    if mcp_gateway.program() is None:
+        return
+    prev = entry('prev', 0x80000000, [JR_RA, NOP])
+    trimmed = entry('trimmed', 0x80000008, [addiu(SP, SP, 0x20), addiu(SP, SP, -0x20), JR_RA, addiu(SP, SP, 0x20)])
+    pad = entry('pad', 0x80000024, [addiu(SP, SP, 0x20)])
+    after_pad = entry('after_pad', 0x80000028, [addiu(SP, SP, -0x20), JR_RA, addiu(SP, SP, 0x20)])
+    entries = [prev, trimmed, pad, after_pad]
+    py_fixes = ef.decide(entries)
+    rust_fixes = ef.decide_rust(entries)
+    assert rust_fixes is not None
+    assert set(rust_fixes) == set(py_fixes)
+    for name in py_fixes:
+        assert (rust_fixes[name].kind, rust_fixes[name].at, rust_fixes[name].confidence) == (
+            py_fixes[name].kind, py_fixes[name].at, py_fixes[name].confidence
+        )
+    # Fallback when gateway binary is unavailable
+    monkeypatch.setattr(mcp_gateway, 'program', lambda: None)
+    assert ef.decide_rust(entries) is None

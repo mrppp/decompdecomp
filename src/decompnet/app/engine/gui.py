@@ -420,11 +420,17 @@ class GuiMixin:
                 state.clear() if slug is None else state.pop(slug, None)
 
     def _helper_match_count(self, proj):
-        ids = [r['id'] for r in self.store.all(
-            "SELECT id FROM agents WHERE origin='local' AND name NOT IN ('you','autopilot')")]
+        ids_json = self.store.read_cache.get(
+            'local-helper-agent-ids-json',
+            self.store.read_version('lease_identities'),
+            lambda: json.dumps([
+                r['id'] for r in self.store.all(
+                    "SELECT id FROM agents WHERE origin='local' AND name NOT IN ('you','autopilot')")
+            ]),
+        )
         return self.project_store(proj['id']).one(
             "SELECT COUNT(*) n FROM functions WHERE project_id=? AND status='matched' "
-            "AND matched_agent_id IN (SELECT value FROM json_each(?))", proj['id'], json.dumps(ids))['n']
+            "AND matched_agent_id IN (SELECT value FROM json_each(?))", proj['id'], ids_json)['n']
 
     def _overview(self, slug: str, proj, *, room_members=True, quick=False) -> dict:
         if (fork := self.fork_slug(slug)):
@@ -492,12 +498,15 @@ class GuiMixin:
                  "(SELECT MAX(created_at) FROM events e WHERE e.project_id=p.id) AS last_activity "
                  "FROM projects p LEFT JOIN project_totals t ON t.project_id=p.id")
         catalog = self.store.all(query + ' ORDER BY p.id DESC')
-        if all(self.project_store(row['id']) is self.store for row in catalog):
-            rows = catalog
-        else:
-            rows = [self.project_store(row['id']).one(query + ' WHERE p.id=?', row['id']) for row in catalog]
-            if any(row is None for row in rows):
-                raise RuntimeError('A project database is missing its summary; reopen the project.')
+        rows = []
+        for row in catalog:
+            store = self.project_store(row['id'])
+            if store is self.store:
+                rows.append(row)
+            else:
+                rows.append(store.cached_one(query + ' WHERE p.id=?', row['id']))
+        if any(row is None for row in rows):
+            raise RuntimeError('A project database is missing its summary; reopen the project.')
         local.rows = {row['slug']:dict(row) for row in rows}
         try:
             yield rows
@@ -734,8 +743,7 @@ class GuiMixin:
         saved_history = history(self.project_store(fn['project_id']), fn, net=self)
         latest = None if fn['matched_source'] or fn['best_source'] else self.project_store(fn['project_id']).one(
             "SELECT source, score FROM attempts WHERE function_id=? AND (source_hash IS NOT NULL OR source IS NOT NULL) ORDER BY id DESC LIMIT 1", fn['id'])
-        x = self.xrefs(proj)
-        syms = self.symbols(proj["id"])
+        x = self.xrefs(proj, fn)
         if not (fn["matched_source"] or fn["best_source"] or latest) and fn["status"] == "open":
             self._seed_for(fn, proj)  # (made again first when what it's made from changed)
             fn = self._function(fn["name"], slug)
@@ -769,8 +777,8 @@ class GuiMixin:
             "source_kind": "matched" if fn["matched_source"] else "best" if fn["best_source"] else
                            "draft" if initial_report.get("compiled_source") else "latest" if latest else "draft" if fn["seed"] else None,
             **saved_history,
-            "calls": [syms.label(a) for a in sorted(x["calls"].get(fn["vram"], ()))],
-            "called_by": [syms.label(a) for a in sorted(x["called_by"].get(fn["vram"], ()))],
+            "calls": [self.xref_label(proj, fn, a, x) for a in sorted(x["calls"].get(fn["vram"], ()))],
+            "called_by": [self.xref_label(proj, fn, a, x) for a in sorted(x["called_by"].get(fn["vram"], ()))],
             "cross_game_hints": self.twins.suggestions(slug, fn["name"]) if include_hints and fn["status"] == "open" else [],
         }
 

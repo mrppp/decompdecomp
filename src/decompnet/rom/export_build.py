@@ -80,8 +80,12 @@ def mixed_mips_abi(stderr: str) -> bool:
     width = r": linking (?:32-bit code with 64-bit code|64-bit code with 32-bit code)$"
     abi = r": ABI mismatch: linking \w+ module with previous \w+ modules$"
     merge = r": failed to merge target specific data of file .+$"
+    # Addressed NOLOAD pools can move the location counter backwards in a
+    # valid overlay link; this warning does not explain a failed link.
+    backwards = r": warning: dot moved backwards before .+$"
     return (any(re.search(width, line) or re.search(abi, line) for line in lines)
-            and all(re.search(width, line) or re.search(abi, line) or re.search(merge, line) for line in lines))
+            and all(re.search(width, line) or re.search(abi, line) or re.search(merge, line)
+                    or re.search(backwards, line) for line in lines))
 
 
 def binutils(tool: str) -> str:
@@ -163,7 +167,8 @@ def objects() -> tuple[list[tuple[str, str, str]], dict[str, str], list[tuple[in
     linker script line names among all the objects it was given, ran for 40 minutes without finishing."""
     out, provides, placed = [], {}, []
     for a in B["assembly"]:
-        out.append(("asm", a["src"], a["obj"]))
+        source = wrap(a['obj'].removesuffix('.o'), [a['src']]) if a.get('wrap') else a['src']
+        out.append(("asm", source, a["obj"]))
     for d in B.get("data", []):  # the game's data from its C (placed as pieces of its segment)
         out.append(("c", d["src"], d["obj"]))
     runs: dict[str, tuple[list[dict], int | None]] = {}  # splat file -> (its current run of assembly, where it ends)
@@ -431,13 +436,18 @@ def segment_addresses() -> dict[str, int]:
     match the image; the final whole-image comparison remains mandatory.
     """
     from elftools.elf.elffile import ELFFile
+    from elftools.elf.relocation import RelocationSection
 
     from decompnet.arch.mips_source_symbols import bindings
+    from decompnet.candidate_work import scope
     from decompnet.elfobj import _function_symbols
 
     suffixes = ('ROM_START', 'ROM_END', 'VRAM', 'VRAM_END', 'BSS_START', 'BSS_END', 'BSS_SIZE')
     names = {f"{seg['name']}_{suffix}" for seg in B['segments'] for suffix in suffixes}
     addresses = {name: value for name, value in B['symbols'].items() if name in names}
+    unresolved = names - addresses.keys()
+    if not unresolved:
+        return addresses
     image = (ROOT / B['image']).read_bytes()
     evidence = {}
     for seg in B['segments']:
@@ -447,17 +457,37 @@ def segment_addresses() -> dict[str, int]:
             path = ROOT / piece['obj']
             with path.open('rb') as stream:
                 elf = ELFFile(stream)
+                # Only relocations against undefined segment names can supply evidence.
+                # Large assembly objects often contain thousands of unrelated functions.
+                relevant = {}
+                for section in elf.iter_sections():
+                    if not isinstance(section, RelocationSection):
+                        continue
+                    symbols = elf.get_section(section['sh_link'])
+                    offsets = relevant.setdefault(section['sh_info'], [])
+                    for relocation in section.iter_relocations():
+                        symbol = symbols.get_symbol(relocation['r_info_sym'])
+                        if symbol['st_shndx'] == 'SHN_UNDEF' and symbol.name in unresolved:
+                            offsets.append(relocation['r_offset'])
+                for offsets in relevant.values():
+                    offsets.sort()
+                if not any(relevant.values()):
+                    continue
                 spans = {name: span for name, span in _function_symbols(elf).items()
                          if elf.get_section(span[0]).name == '.text'}
             obj = path.read_bytes() if spans else b''
-            for name, (_, start, size) in spans.items():
-                vram = piece['vram'] + start
-                offset = seg['start'] + vram - seg['vram']
-                target = image[offset:offset + size] if offset >= 0 else b''
-                for found in bindings(obj, name, target, vram,
-                                      lambda symbol: None if symbol in names and symbol not in addresses else 0,
-                                      ignore_pc16=True):
-                    evidence.setdefault(found['name'], set()).add(found['address'])
+            with scope():
+                for name, (section, start, size) in spans.items():
+                    offsets = relevant.get(section, ())
+                    at = bisect_left(offsets, start)
+                    if at == len(offsets) or offsets[at] >= start + size:
+                        continue
+                    vram = piece['vram'] + start
+                    offset = seg['start'] + vram - seg['vram']
+                    target = image[offset:offset + size] if offset >= 0 else b''
+                    for found in bindings(obj, name, target, vram,
+                                          lambda symbol: None if symbol in unresolved else 0, ignore_pc16=True):
+                        evidence.setdefault(found['name'], set()).add(found['address'])
     for name, values in evidence.items():
         if len(values) != 1:
             fail(f'Conflicting original startup addresses for {name}; review the segment layout.')
@@ -518,7 +548,11 @@ def linker_script(provides: dict[str, str], placed: list[tuple[int, int, str]], 
                 if symbol["st_shndx"] != "SHN_UNDEF":
                     continue
                 name = symbol.name
-                address = AUTO_NAME.match(name) or re.fullmatch(r"\.L([0-9A-Fa-f]{8})(?:_[\w]+)?", name)
+                # A scoped overlay may define an automatic name locally in
+                # one object while another object refers to it. Its suffix
+                # identifies the bank; the first address is still the target.
+                base = re.sub(r'_(?:code|program)_[0-9A-Fa-f]{8}(?:_[0-9A-Fa-f]+)?$', '', name)
+                address = AUTO_NAME.fullmatch(base) or re.fullmatch(r"\.L([0-9A-Fa-f]{8})(?:_[\w]+)?", name)
                 if address:
                     auto_addresses[name] = int(address.group(1), 16)
     lines += [f'PROVIDE("{name}" = 0x{address:08X});' for name, address in sorted(auto_addresses.items())]
@@ -596,7 +630,13 @@ def build() -> bool:
             if hashlib.sha1(original).hexdigest() != cartridge["sha1"]:
                 raise ValueError("original cartridge checksum differs from the fixed export target")
             reference = original
-            if cartridge.get("verified_blocks"):
+            if rows := cartridge.get("runtime_zlib"):
+                from decompnet.consoles.n64.runtime_zlib import verify_analysis
+
+                if not verify_analysis(original, out, rows):
+                    fail("Rebuilt code differs from the original runtime compressed programs.")
+                out = original
+            elif cartridge.get("verified_blocks"):
                 from decompnet.consoles.n64.code import verify_unpacked_analysis
 
                 if not verify_unpacked_analysis(original, out):
@@ -608,17 +648,29 @@ def build() -> bool:
                 if not verify_analysis(original, out, boot_ranges):
                     fail("Rebuilt code differs from the original compressed boot programs.")
                 out = original
+            elif cipher_ranges := cartridge.get("byte_cipher_ranges"):
+                from decompnet.consoles.n64.runtime_byte_cipher import verify_analysis
+
+                if not verify_analysis(original, out, cipher_ranges):
+                    fail("Rebuilt code differs from the original runtime-decoded program.")
+                out = original
             elif cartridge.get("indexed_archive"):
                 from decompnet.consoles.n64.indexed_runtime_code import verify_analysis
 
                 if not verify_analysis(original, out):
                     fail("Rebuilt code differs from the original compressed archive members.")
                 out = original
-            elif rows := cartridge.get("runtime_zlib"):
-                from decompnet.consoles.n64.runtime_zlib import verify_analysis
+            elif cartridge.get("table_overlays"):
+                from decompnet.consoles.n64.overlays import verify_analysis
 
-                if not verify_analysis(original, out, rows):
-                    fail("Rebuilt code differs from the original runtime compressed programs.")
+                if not verify_analysis(original, out):
+                    fail("Rebuilt code differs from the original table-defined overlays.")
+                out = original
+            elif boot_ranges := cartridge.get("paged_boot_ranges"):
+                from decompnet.consoles.n64.indexed_tlb_code import verify_analysis
+
+                if not verify_analysis(original, out, boot_ranges):
+                    fail("Rebuilt code differs from the original paged programs.")
                 out = original
             else:
                 out = rebuild_cartridge(out, original, cartridge["blocks"])
@@ -677,16 +729,18 @@ def check(name: str) -> bool:
     big = B["big_endian"]
     rf = split.parse_function(ROOT / fn["asm"], fn["seg"], big)
     target = match.target_from_split(rf, table.resolve, big, B.get("gp") or 0)
-    image = (ROOT / B["image"]).read_bytes()
-
-    def read(addr: int, n: int) -> bytes | None:
-        for seg in B["segments"]:
-            if seg["kind"] == "code":
-                size = (seg["end"] if seg["end"] is not None else len(image)) - seg["start"]
-                if seg["vram"] <= addr and addr + n <= seg["vram"] + size:
-                    at = seg["start"] + addr - seg["vram"]
-                    return image[at:at + n]
-        return None
+    from export_entry import shared_delay_target, verified_image_reader, verify_target
+    try:
+        image, read = verified_image_reader(ROOT, B)
+    except (OSError, ValueError) as error:
+        print(f"{name}: {error}")
+        return False
+    try:
+        target = shared_delay_target(image, B, fn, target)
+        verify_target(image, B, fn, target)
+    except ValueError as error:
+        print(f"{name}: {error}")
+        return False
 
     cfg = compiler_config(ROOT, {"compiler": compiler_for(B, fn["vram"], fn)})
     cfg.include_dirs = (str(ROOT / "include"),)
@@ -698,16 +752,26 @@ def check(name: str) -> bool:
         print(res.log)
         return False
     symbol = fn.get('symbol') or fn['name']
-    linked = match.link(res.obj, symbol, target, table, read)
-    if not linked.exact:
+    from decompnet.consoles import get
+
+    console = get(B.get("platform"))
+    linker = console.link_function if console.rust_desktop_judge else match.link
+    try:
+        linked = linker(res.obj, symbol, target, table, read)
+    except ValueError as error:
+        print(f"{name}: {error}")
+        return False
+    if not linked.exact or linked.missing_data_reads:
         print(f"{name}: not identical yet")
         for p in linked.problems:
             print(f"  - {p}")
+        for address, size in linked.missing_data_reads:
+            print(f"  - unverified constant at 0x{address:08X} ({size} bytes); add a reviewed data mapping")
         return False
     fn["c"] = src
     from decompnet.rom.export import _section_bases, _single_definition
     _,problem=_section_bases(linked.placements)
-    if problem or not _single_definition(res.obj,symbol):
+    if problem or not _single_definition(res.obj,symbol) or fn.get('shared_delay'):
         # A full-image rebuild still has to pass before this becomes accepted C.
         fn['entry_only']=True
         fn['own']={}

@@ -47,7 +47,7 @@ def rust_overlay_parity(monkeypatch):
 
 
 @pytest.mark.parametrize('compressed', [False, True])
-def test_rebuild_uso_checks_text_and_symbol_binding(tmp_path, compressed):
+def test_rebuild_uso_checks_text_and_symbol_binding(tmp_path, compressed, monkeypatch):
     if toolchains.installed('ido-5.3') is None:
         pytest.skip('needs IDO 5.3')
     cfg = compiler_config(tmp_path, {'compiler': {'toolchain': 'ido-5.3', 'flags': toolchains.get('ido-5.3').flags}})
@@ -71,6 +71,24 @@ def test_rebuild_uso_checks_text_and_symbol_binding(tmp_path, compressed):
     assert missing.problems == [f'Overlay relocation at +0x{at:X} requires {uso_match.alias(region.offset, index)}.'
                                 for at, index in [(0, 4), (4, 3)]]
     assert uso.rebuild(cartridge, [('test_entry', info, built.obj)]) == cartridge
+    from decompnet.app import mcp_gateway
+    from decompnet.rom.desktop_judge import RustJudge
+
+    if mcp_gateway.built():
+        calls = []
+        def audited_overlay(judge, *args):
+            result = audit_overlay(judge._exchange, *args)
+            calls.append(result.exact)
+            return result
+
+        with monkeypatch.context() as audit:
+            audit.setattr(RustJudge, "link_overlay", audited_overlay)
+            token = uso_match.overlay_linker.set(None)
+            try:
+                assert uso.rebuild(cartridge, [('test_entry', info, built.obj)]) == cartridge
+                assert calls == [True]
+            finally:
+                uso_match.overlay_linker.reset(token)
     wrong = compile_source(cfg, '', source.replace(binding, uso_match.alias(region.offset, 2)))
     assert wrong.ok, wrong.log
     result = uso_match.link(wrong.obj, 'test_entry', code, info)
@@ -1323,9 +1341,31 @@ def test_uso_desktop_and_shared_queue_use_rust(tmp_path, monkeypatch, toolchain)
                "compiler": compiler, "header_sha256": hashlib.sha256(header.encode()).hexdigest()}
     from decompnet.rom.verifier_link import overlay_linker
 
+    fn = net._function("f1", "game")
+    proj = net.project_row("game", sync=False)
+    bad = compile_source(compiler_config(tmp_path, {"compiler": compiler}), header, wrong)
+    assert bad.ok, bad.log
+    batch = net._judge_random_batch(fn, proj, [built.obj, bad.obj, b""])
+    assert batch is not None
+    _, judgments = batch
+    assert judgments[-1] is None  # A declined input leaves its neighbors and their order intact.
     token = overlay_linker.set(None)
     try:
-        scores = queue_parity(tmp_path, net, request, [exact, wrong], worker_module=__name__)
+        from decompnet import scoring
+
+        for obj, (candidate, diff, clean) in zip((built.obj, bad.obj), judgments[:2], strict=True):
+            oracle = _python_link(obj, fn["name"], body.code, info)
+            score = scoring._diff(net._target_obj(fn, proj), oracle.candidate, details=False)
+            assert candidate == oracle.candidate and clean == (not oracle.problems)
+            assert (diff.score, diff.bytes_match) == (0 if oracle.exact else max(1, score.score), oracle.exact)
+    finally:
+        overlay_linker.reset(token)
+
+    token = overlay_linker.set(None)
+    try:
+        with monkeypatch.context() as python:
+            python.setenv("DECOMP_MCP_GATEWAY", "0")
+            scores = queue_parity(tmp_path, net, request, [exact, wrong], worker_module=__name__)
     finally:
         overlay_linker.reset(token)
     assert scores[0] == 0 and scores[1] > 0
@@ -1357,3 +1397,271 @@ def test_uso_desktop_and_shared_queue_use_rust(tmp_path, monkeypatch, toolchain)
         assert trace.read_text().splitlines() == ["False", "False", "True"]
     finally:
         pool.close()
+def test_native_reimport_rebinds_only_unambiguous_jal_references():
+    from types import SimpleNamespace
+
+    from decompnet.consoles.n64.uso_match import rebind_native_calls
+
+    def jal(address):
+        return SimpleNamespace(word=0x0C000000 | ((address >> 2) & 0x03FFFFFF))
+
+    fn = SimpleNamespace(name='function', vram=0x80001000,
+                         lines=[jal(0x80002000), jal(0x80003000)],
+                         uso={'native': True, 'section': 0x1234, 'relocs': [[0, 4, 3], [4, 4, 7]],
+                              'local_calls': [[0, 3, 0x2000]]})
+    source = 'void f(void) { D_80002000(); func_80003000(); } /* D_80002000 */'
+    assert rebind_native_calls(fn, source) == (
+        'void f(void) { uso_1234_sym_3_text_2000(); uso_1234_sym_7(); } /* D_80002000 */')
+    fn.lines[1] = jal(0x80002000)
+    assert rebind_native_calls(fn, source) == source
+    fn.uso['native'] = False
+    assert rebind_native_calls(fn, source) == source
+
+
+def test_reimport_macro_retry_separates_only_complete_placeholder_calls():
+    from types import SimpleNamespace
+
+    from decompnet.consoles.n64.reimport_bindings import _macro_variant
+
+    fn = {'name': 'work', 'target': bytes.fromhex('0c0000000c0000000c000000')}
+    source = 'int work(void) { return FCALL(first)(1) + CALL(second)(2) + D_80000000(3); } /* CALL(comment) */'
+    header = 'extern int D_80000000();\n#define CALL(f) D_80000000\n#define FCALL(f) D_80000000\n'
+    info = {'section': 0x1234, 'relocs': [[0, 4, 2], [4, 4, 3], [8, 4, 4]]}
+    candidate = SimpleNamespace(relocs=[SimpleNamespace(offset=0, type=4, symbol='D_80000000'),
+                                        SimpleNamespace(offset=4, type=4, symbol='D_80000000'),
+                                        SimpleNamespace(offset=8, type=4, symbol='D_80000000')])
+    result = _macro_variant(fn, source, header, candidate, info, '')
+    assert '#define decomp_overlay_call_1 FCALL(first)' in result
+    assert '#define decomp_overlay_call_2 CALL(second)' in result
+    assert '#define decomp_overlay_call_3 D_80000000' in result
+    assert '#define decomp_overlay_call_1 uso_1234_sym_2' in result
+    assert '#define decomp_overlay_call_2 uso_1234_sym_3' in result
+    assert '#define decomp_overlay_call_3 uso_1234_sym_4' in result
+    assert 'decomp_overlay_call_1(1)' in result and 'decomp_overlay_call_3(3)' in result
+    assert '/* CALL(comment) */' in result
+    implicit = _macro_variant(fn, source, '#define CALL(f) D_80000000\n#define FCALL(f) D_80000000\n',
+                              candidate, info, '')
+    assert 'extern int uso_1234_sym_2();' in implicit and 'extern int uso_1234_sym_4();' in implicit
+    assert _macro_variant(fn, source, header, candidate, info | {'relocs': [[0, 4, 2]]}, '') is None
+    candidate.relocs[1].symbol = 'other'
+    assert _macro_variant(fn, source, header, candidate, info, '') is None
+
+
+def test_reimport_data_retry_requires_a_site_for_each_placeholder_relocation():
+    from types import SimpleNamespace
+
+    from decompnet.consoles.n64.reimport_bindings import _data_variant
+
+    fn = {'name': 'work'}
+    source = 'int work(void) { return XDATA(first, a, 0) + XDATA(second, b, 0); }'
+    header = 'extern int D_00000000;\n#define first D_00000000\n#define second D_00000000\n'
+    candidate = SimpleNamespace(relocs=[SimpleNamespace(offset=4, type=6, symbol='D_00000000', addend=0),
+                                        SimpleNamespace(offset=12, type=6, symbol='D_00000000', addend=0)])
+    target = SimpleNamespace(relocs=[SimpleNamespace(offset=4, type=6, symbol='uso_1_sym_2', addend=0),
+                                     SimpleNamespace(offset=12, type=6, symbol='uso_1_sym_3', addend=0)])
+    result = _data_variant(fn, source, header, candidate, target)
+    assert '#define decomp_overlay_data_1 XDATA(first, a, 0)' in result
+    assert '#define decomp_overlay_data_1 XDATA(uso_1_sym_2, a, 0)' in result
+    assert '#define decomp_overlay_data_2 XDATA(second, b, 0)' in result
+    assert '#define decomp_overlay_data_2 XDATA(uso_1_sym_3, b, 0)' in result
+    assert _data_variant(fn, source, header.replace('#define first D_00000000', '#define first other'),
+                         candidate, target) is None
+    target.relocs[1].addend = 4
+    assert _data_variant(fn, source, header, candidate, target) is None
+    candidate.relocs.pop()
+    assert _data_variant(fn, source, header, candidate, target) is None
+
+
+def test_reimport_direct_retry_separates_each_placeholder_and_preserves_port_calls():
+    from types import SimpleNamespace
+
+    from decompnet.consoles.n64.reimport_bindings import _direct_variant
+
+    fn = {'name': 'work'}
+    source = 'int work(void) { return func_00000000(1) + func_00000000(2); }'
+    header = 'extern int func_00000000();'
+    candidate = SimpleNamespace(relocs=[SimpleNamespace(offset=4, type=4, symbol='func_00000000'),
+                                        SimpleNamespace(offset=12, type=4, symbol='func_00000000')])
+    target = SimpleNamespace(relocs=[SimpleNamespace(offset=4, type=4, symbol='uso_1_sym_2'),
+                                     SimpleNamespace(offset=12, type=4, symbol='uso_1_sym_3')])
+    result = _direct_variant(fn, source, header, candidate, target, '')
+    assert '#define decomp_overlay_direct_1 func_00000000' in result
+    assert '#define decomp_overlay_direct_1 uso_1_sym_2' in result
+    assert '#define decomp_overlay_direct_2 uso_1_sym_3' in result
+    assert 'decomp_overlay_direct_1(1)' in result and 'decomp_overlay_direct_2(2)' in result
+    pointer_result = _direct_variant(fn, source, 'void *func_00000000();', candidate, target, '')
+    assert 'void *uso_1_sym_2();' in pointer_result and 'void *uso_1_sym_3();' in pointer_result
+    scoped_source = '#define TYPE void *\nTYPE func_00000000();\n' + source
+    scoped = _direct_variant(fn, scoped_source, '', candidate, target, '')
+    assert scoped.index('TYPE func_00000000();') < scoped.index('TYPE uso_1_sym_2();')
+    fallback = _direct_variant(fn, source, 'UNKNOWN_TYPE func_00000000();', candidate, target, '', prefer_decl=False)
+    assert 'extern int uso_1_sym_2();' in fallback and 'extern int uso_1_sym_3();' in fallback
+    candidate.relocs.pop()
+    assert _direct_variant(fn, source, header, candidate, target, '') is None
+
+
+def test_reimport_separates_data_uses_only_outside_macros():
+    from types import SimpleNamespace
+
+    from decompnet.consoles.n64.reimport_bindings import _split_direct_data
+
+    fn = {'name': 'work'}
+    source = 'int work(void) { return D_00000000 + D_00000000; }'
+    header = 'extern int D_00000000;\n#define STRINGIFY(x) #x\n'
+    candidate = SimpleNamespace(relocs=[SimpleNamespace(type=6, symbol='D_00000000'),
+                                        SimpleNamespace(type=6, symbol='D_00000000')])
+    result = _split_direct_data(fn, source, header, candidate)
+    assert '#define decomp_overlay_data_ref_1 D_00000000' in result
+    assert 'extern int decomp_overlay_data_ref_2;' in result
+    assert 'return decomp_overlay_data_ref_1 + decomp_overlay_data_ref_2;' in result
+    call_source = source.replace('D_00000000 + D_00000000', 'D_80000000(D_00000000, D_00000000)')
+    assert _split_direct_data(fn, call_source, header, candidate) is not None
+    assert _split_direct_data(fn, source.replace('D_00000000;', 'STRINGIFY(D_00000000);'), header, candidate) is None
+    candidate.relocs.pop()
+    assert _split_direct_data(fn, source, header, candidate) is None
+
+
+def test_reimport_groups_repeated_data_aliases_and_preserves_port_expressions():
+    from types import SimpleNamespace
+
+    from decompnet.consoles.n64.reimport_bindings import _grouped_data
+
+    fn = {'name': 'work'}
+    source = 'int work(void) { return XDATA(first, a, 0) + XDATA(first, a, 0) + XDATA(second, b, 0); }'
+    header = 'extern int D_00000000;\n#define first D_00000000\n#define second D_00000000\n'
+    candidate = SimpleNamespace(relocs=[SimpleNamespace(type=6, symbol='D_00000000') for _ in range(3)])
+    result = _grouped_data(fn, source, header, candidate)
+    assert '#define decomp_overlay_group_site_1 XDATA(first, a, 0)' in result
+    assert '#define decomp_overlay_group_site_2 XDATA(decomp_overlay_group_ref_1, a, 0)' in result
+    assert '#define decomp_overlay_group_site_3 XDATA(decomp_overlay_group_ref_2, b, 0)' in result
+    assert _grouped_data(fn, source, header.replace('#define first D_00000000', '#define first other'),
+                         candidate) is None
+
+
+def test_reimport_groups_repeated_direct_casts_when_compiler_merges_loads():
+    from types import SimpleNamespace
+
+    from decompnet.consoles.n64.reimport_bindings import _split_direct_data
+
+    fn = {'name': 'work'}
+    source = ('int work(void) { return ((State *)(&D_00000000))->value + '
+              '((State *)(&D_00000000))->other + (char *)&D_00000000; }')
+    header = 'extern int D_00000000;\n#define READ(x) (x)\n'
+    candidate = SimpleNamespace(relocs=[SimpleNamespace(type=6, symbol='D_00000000') for _ in range(2)])
+    result = _split_direct_data(fn, source, header, candidate, group_casts=True)
+    assert result.count('#define decomp_overlay_data_ref_1 D_00000000') == 1
+    assert result.count('((State *)(&decomp_overlay_data_ref_1))') == 2
+    assert '(char *)&decomp_overlay_data_ref_3' in result
+    assert _split_direct_data(fn, source, header, candidate) is None
+    assert _split_direct_data(fn, source.replace('((State *)(&D_00000000))->other',
+                                                 'READ(((State *)(&D_00000000))->other)'),
+                              header, candidate, group_casts=True) is None
+
+
+def test_reimport_separates_an_indexed_use_of_a_local_placeholder_pointer():
+    from decompnet.consoles.n64.reimport_bindings import _split_local_pointer
+
+    source = ('int work(void) { int *p; p = &D_00000000; '
+              'return ((int *)p)[3] + p[4]; }')
+    header = 'extern int D_00000000;\n#define READ(x) (x)\n'
+    result = _split_local_pointer({'name': 'work'}, source, header)
+    assert '#define decomp_overlay_local_site p' in result
+    assert '#define decomp_overlay_local_site (&decomp_overlay_local_ref)' in result
+    assert '((int *)decomp_overlay_local_site)[3] + p[4]' in result
+    assert _split_local_pointer({'name': 'work'}, source.replace('((int *)p)[3]', 'READ(((int *)p)[3])'),
+                                header) is None
+    assert _split_local_pointer({'name': 'work'}, source.replace('p[4]', '((int *)p)[4]'), header) is None
+
+
+def test_reimport_direct_retry_can_bind_nested_calls_inside_first():
+    from types import SimpleNamespace
+
+    from decompnet.consoles.n64.reimport_bindings import _direct_variant
+
+    fn = {'name': 'work'}
+    source = 'int work(void) { return func_00000000(1) + func_00000000(func_00000000(2)); }'
+    candidate = SimpleNamespace(relocs=[SimpleNamespace(offset=i, type=4, symbol='func_00000000') for i in (4, 8, 12)])
+    target = SimpleNamespace(relocs=[SimpleNamespace(offset=i, type=4, symbol=f'uso_1_sym_{n}')
+                                     for i, n in ((4, 1), (8, 2), (12, 3))])
+    result = _direct_variant(fn, source, 'extern int func_00000000();', candidate, target, '', nested_first=True)
+    assert '#define decomp_overlay_direct_1 uso_1_sym_1' in result
+    assert '#define decomp_overlay_direct_2 uso_1_sym_3' in result
+    assert '#define decomp_overlay_direct_3 uso_1_sym_2' in result
+    assert '#define decomp_overlay_direct_2 func_00000000' in result
+
+
+def test_reimport_groups_named_objects_but_skips_macro_arguments():
+    from types import SimpleNamespace
+
+    from decompnet.consoles.n64.reimport_bindings import _group_object_data
+
+    fn = {'name': 'work'}
+    header = 'extern int D_00000000;\n#define saved_object D_00000000\n#define READ(x) (x)\n'
+    source = 'int work(void) { return D_00000000 + saved_object + D_00000000; }'
+    candidate = SimpleNamespace(relocs=[SimpleNamespace(type=6, symbol='D_00000000') for _ in range(3)])
+    result = _group_object_data(fn, source, header, candidate)
+    assert '#define decomp_overlay_object_ref_1 D_00000000' in result
+    assert '#define decomp_overlay_object_ref_2 saved_object' in result
+    assert 'extern int decomp_overlay_object_ref_1;' in result
+    assert 'decomp_overlay_object_ref_1 + decomp_overlay_object_ref_2' in result
+    assert _group_object_data(fn, source.replace('saved_object +', 'READ(saved_object) +'), header, candidate) is None
+
+
+def test_reimport_float_prototype_retry_is_scoped_to_undeclared_loader_calls():
+    from types import SimpleNamespace
+
+    from decompnet.consoles.n64.reimport_bindings import _float_prototype_variants
+
+    fn = {'name': 'work'}
+    target = SimpleNamespace(relocs=[SimpleNamespace(type=4, symbol='uso_ABC_sym_7')])
+    source = 'void work(void) { uso_ABC_sym_7(ptr->value, nested(1, 2), 1.0f); }'
+    variants = _float_prototype_variants(fn, source, '', target)
+    assert len(variants) == 1
+    assert '#ifndef PORT\nextern int uso_ABC_sym_7(int, int, float);\n#endif' in variants[0]
+    assert _float_prototype_variants(fn, source, 'extern int uso_ABC_sym_7(int, int, float);', target) == []
+    assert _float_prototype_variants(fn, source, '', SimpleNamespace(relocs=[])) == []
+    assert _float_prototype_variants(fn, source.replace('1.0f', '1.0'), '', target) == []
+
+
+def test_reimport_binding_retry_returns_only_exact_result(monkeypatch):
+    import json
+    from types import SimpleNamespace
+
+    from decompnet.consoles.n64 import reimport_bindings
+
+    class FakeNet:
+        def __init__(self, exact):
+            self.exact = exact
+            self.compiles = 0
+
+        def _contexts(self, pid, units):
+            return {'unit': {'header': 'header'}}
+
+        def _compile(self, project, header, source, fn):
+            self.compiles += 1
+            return SimpleNamespace(ok=True, obj=source)
+
+        def _evaluate(self, fn, project, obj):
+            return SimpleNamespace(relocs=[]), self.exact and self.compiles > 1, []
+
+        def _target_obj(self, fn, project):
+            return object()
+
+        def console(self, project):
+            return SimpleNamespace(separate_overlay_reference=lambda binding, number: binding)
+
+    monkeypatch.setattr(reimport_bindings.overlay_donor_aliases, 'explicit_symbol_bindings',
+                        lambda source, header, candidate, target, separate: (source, header + '\nmarker'))
+    monkeypatch.setattr(reimport_bindings, '_macro_variant', lambda *args: None)
+    fn = {'name': 'work', 'project_id': 1, 'unit': 'unit', 'meta': json.dumps({'uso': {'native': True, 'section': 1}})}
+    assert reimport_bindings.retry(FakeNet(True), {}, fn, 'source') == 'source\n\n#ifndef PORT\n\nmarker\n#endif\n'
+    assert reimport_bindings.retry(FakeNet(False), {}, fn, 'source') is None
+    class BrokenNet(FakeNet):
+        def _compile(self, project, header, source, fn):
+            raise IndexError('malformed metadata')
+
+    assert reimport_bindings.retry(BrokenNet(True), {}, fn, 'source') is None
+    fn['meta'] = json.dumps({'uso': {'native': False, 'section': 1}})
+    assert reimport_bindings.retry(FakeNet(True), {}, fn, 'source') is None
+
+

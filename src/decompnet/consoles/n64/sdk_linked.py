@@ -32,6 +32,40 @@ _KNOWN = {
 # The PI manager references the EPI DMA entry. The scheduler uses linked
 # addresses for queues and OS globals when saving and restoring context.
 _LIBULTRA = {
+    # Four helpers match the 2.0I llcvt object byte for byte. The two unsigned
+    # conversions differ only at the linked constant addresses; both constants match.
+    '6da1a6a2bda687d50e798d80c342948ad1738202': {
+        '48aaeb35564e08822c2bdb27216388c251c5694800d6ecdfcf7e097b9a755ac0':
+            ('__d_to_ll', 28, True, 'libc/llcvt.c'),
+        'f8bea959cb8ea987ad5d91b842cf546fb7d18ff8fc740c2e8417d4270aad84cd':
+            ('__f_to_ll', 28, True, 'libc/llcvt.c'),
+        'dcff610b8bf0a19cae292358d4dc3be7813ca66df72ab3e63e365fbd2665a814':
+            ('__d_to_ull', 160, True, 'libc/llcvt.c'),
+        '00dc74dfb22b0b1c45e63f0c92c27b961bc5b9e4dd13d1714fefb39495e8ce0e':
+            ('__f_to_ull', 156, True, 'libc/llcvt.c'),
+        '3ba11f1a28a9802b21e5d730228be65dacb4301cb4c994f6806afc96828168e9':
+            ('__ll_to_d', 24, True, 'libc/llcvt.c'),
+        '2982a1e508fc621881ff0dd7f87fbd3b7c4887c2e03cfb32508c90fe86bb5fe5':
+            ('__ll_to_f', 24, True, 'libc/llcvt.c'),
+    },
+    # Six consecutive conversion helpers were compared instruction by instruction with the pinned
+    # libultra 2.0I build of libc/llcvt.c. Four bodies are identical; the two unsigned conversions
+    # differ only in their linked constant addresses, and both eight-byte constants also match.
+    # Bind these short or relocated bodies to the complete original and expanded analysis images.
+    'cf806ff2603640a748fca5026ded28802f1f4a50': {
+        '48aaeb35564e08822c2bdb27216388c251c5694800d6ecdfcf7e097b9a755ac0':
+            ('__d_to_ll', 28, True, 'libc/llcvt.c'),
+        'f8bea959cb8ea987ad5d91b842cf546fb7d18ff8fc740c2e8417d4270aad84cd':
+            ('__f_to_ll', 28, True, 'libc/llcvt.c'),
+        'f827e7595e739486bed493f6652a7f4f147490ddcb4bf2134eaa2711cbaa426a':
+            ('__d_to_ull', 160, True, 'libc/llcvt.c'),
+        'c026001547b5a50c4149ac721e28d292d23ba56d3986c458544b586143391b6c':
+            ('__f_to_ull', 156, True, 'libc/llcvt.c'),
+        '3ba11f1a28a9802b21e5d730228be65dacb4301cb4c994f6806afc96828168e9':
+            ('__ll_to_d', 24, True, 'libc/llcvt.c'),
+        '2982a1e508fc621881ff0dd7f87fbd3b7c4887c2e03cfb32508c90fe86bb5fe5':
+            ('__ll_to_f', 24, True, 'libc/llcvt.c'),
+    },
     # Complete linked bytes from an image whose public symbol map identifies these entries.
     # The interrupt routines were compared instruction by instruction with a verified SDK build:
     # only the linked addresses of the same globals and interrupt-mask table differ. The table's
@@ -107,8 +141,27 @@ _LIBULTRA = {
             ('osSetIntMask', 160, False, 'os/setintmask.s'),
     },
 }
+_LIBULTRA['0f07d05f6696deb9df26481881723517833a134c'] = _LIBULTRA['cf806ff2603640a748fca5026ded28802f1f4a50']
+# This complete interrupt-mask body agrees instruction by instruction with a
+# known linked SDK build; only its two linked data addresses differ. Bind the
+# digest to both the cartridge and its verified expanded analysis image.
+_LIBULTRA['f8c7ae14df7341881346b1ceaf838d2219291279'] = {
+    'edc0efe838c67cb9e72ccb30fe6d1dff36e113b8336b749cc830754949764dc0':
+        ('osSetIntMask', 160, False, 'os/setintmask.s'),
+}
+_LIBULTRA['b31db97a665dcc5c1a100a886b1ca76eea565d8c'] = _LIBULTRA['f8c7ae14df7341881346b1ceaf838d2219291279']
 SIZES = tuple(sorted({size for entries in _KNOWN.values() for _, size in entries.values()}
                      | {entry[1] for entries in _LIBULTRA.values() for entry in entries.values()}))
+
+
+def assembly_fingerprints(image: bytes) -> dict[int, set[str]]:
+    """Full linked assembly digests for this exact image, grouped by body size."""
+    entries = _LIBULTRA.get(hashlib.sha1(image).hexdigest(), {})
+    result = {}
+    for digest, (_, size, from_c, _) in entries.items():
+        if not from_c:
+            result.setdefault(size, set()).add(digest)
+    return result
 
 
 def identify(code: bytes, image_sha1: str) -> dict | None:

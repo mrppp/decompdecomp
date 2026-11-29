@@ -15,6 +15,7 @@ no tokens.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import logging
@@ -245,6 +246,67 @@ def rom_print(fn, arch: str, big_endian: bool, label) -> Print:
             alt = _key(mask_relocs(raw, [Reloc(o, t, "", 0) for o, t in layout], arch, big_endian), layout)
     return Print(_key(code, [(o, t) for o, t, _ in relocs]), [label(a) for _, _, a in relocs], len(fn["target"] or b""),
                  [a for _, _, a in relocs], raw_digest=_raw_digest(raw), alt_key=alt)
+
+
+def rom_prints_rust(rows, arch_name: str, big_endian: bool, label) -> dict[int, Print] | None:
+    """Run `decomp-mcp-gateway twins-prints` when available; return None on missing binary or error."""
+    import subprocess
+
+    from . import mcp_gateway
+
+    exe = mcp_gateway.program()
+    if exe is None:
+        return None
+    masks = {
+        str(rtype): list(spec)
+        for (a, rtype), spec in MASKS_BY_ARCH.items()
+        if a == arch_name
+    }
+    payload = {
+        "arch": arch_name,
+        "big_endian": bool(big_endian),
+        "masks": masks,
+        "functions": [
+            {
+                "id": int(r["id"]),
+                "target_hex": bytes(r["target"] or b"").hex(),
+                "relocs": [
+                    [int(x[0]), int(x[1]), int(x[2])]
+                    for x in json.loads(r["relocs"] or "[]")
+                    if len(x) >= 3
+                ],
+            }
+            for r in rows
+        ],
+    }
+    try:
+        proc = subprocess.run(
+            [str(exe), "twins-prints"],
+            input=json.dumps(payload),
+            text=True,
+            capture_output=True,
+            timeout=120,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    try:
+        raw = json.loads(proc.stdout)
+    except ValueError:
+        return None
+    out: dict[int, Print] = {}
+    for item in raw.get("prints", ()):
+        addrs = [int(a) for a in item["addrs"]]
+        out[int(item["id"])] = Print(
+            item["key"],
+            [label(a) for a in addrs],
+            int(item["size"]),
+            addrs,
+            raw_digest=item["raw_digest"],
+            alt_key=item["alt_key"],
+        )
+    return out
 
 
 def rom_renames(syms, source: str, a: Print, b: Print, a_name: str, b_name: str, syms_b=None) -> dict[str, str] | None:
@@ -480,10 +542,20 @@ class Twins:
         cfg = self.net.cfg(proj)
         syms = self.net.symbols(proj["id"])
         from .maintenance import checkpoint
+        rows = self.net.project_store(proj['id']).all(
+            "SELECT id, target, relocs FROM functions WHERE project_id=? AND status!='asm'",
+            proj["id"],
+        )
+        checkpoint()
+        arch_name = proj["arch"] or "mips"
+        big_endian = bool(cfg.get("big_endian", True))
+        rust_out = rom_prints_rust(rows, arch_name, big_endian, syms.label)
+        if rust_out is not None:
+            return rust_out
         out = {}
-        for row in self.net.project_store(proj['id']).all("SELECT id, target, relocs FROM functions WHERE project_id=? AND status!='asm'", proj["id"]):
+        for row in rows:
             checkpoint()
-            out[row["id"]] = rom_print(row, proj["arch"] or "mips", bool(cfg.get("big_endian", True)), syms.label)
+            out[row["id"]] = rom_print(row, arch_name, big_endian, syms.label)
         return out
 
     def _fork_prints(self, proj, *, matched_only=False, function_ids=None, job=None) -> dict[int, Print]:
@@ -1062,7 +1134,7 @@ class Twins:
                 if job is not None and (job.stop.is_set() or (hasattr(job,'reuse_limit') and exhausted(job))):return matched
                 matched+=reuse_partial(self,proj,wanted,mine,job,projects=[other],budget_state=partial_state)
             return matched
-        if not (fork or self.net.is_rom(proj)) or slug in self.net.links:
+        if not (fork or self.net.is_rom(proj)) or (slug in self.net.links and not getattr(job, 'cross_exhaustive', False)):
             return 0
         from .free_candidates import exhausted
         bounded = job is not None and hasattr(job, 'reuse_limit')
@@ -1103,7 +1175,6 @@ class Twins:
         return matched
 
     def _rom_to_rom(self, agent, proj, other, wanted, mine, job):
-        from .cross_game_progress import report
         from .free_candidates import exhausted
         bounded = job is not None and hasattr(job, 'reuse_limit')
         cfg = self.net.cfg(proj)
@@ -1135,50 +1206,59 @@ class Twins:
         source_symbols = self.net.symbols(other["id"])
         target_symbols = self.net.symbols(proj["id"])
         header = self.net._context(other["id"])["header"]
-        for a in sources:
-            if job is not None and job.stop.is_set():
+        from .cross_fanout import Fanout
+        with Fanout(job, purpose='Cross-game same-code trials', project=proj['slug']) as fanout:
+            for a in sources:
+                if fanout.stopped():
+                    break
+                pa = source_prints.get(a["function_id"])
+                if pa is None:
+                    continue
+                for b_id in wanted.get(a["fingerprint"], []):
+                    if bounded and exhausted(job):
+                        break
+                    fanout.submit(b_id, functools.partial(self._rom_trial, agent, proj, other, a, pa, b_id, mine,
+                                                          source_symbols, target_symbols, header, job))
+                else:
+                    continue
                 break
-            pa = source_prints.get(a["function_id"])
-            if pa is None:
-                continue
-            for b_id in wanted.get(a["fingerprint"], []):
-                if bounded and exhausted(job):
-                    return matched
-                b = self.net.project_store(proj['id']).one("SELECT * FROM functions WHERE id=? AND status='open'", b_id)
-                if b is None or self.net.project_store(proj['id']).one("SELECT 1 FROM claims WHERE function_id=?", b_id):
-                    continue
-                if job is not None:
-                    job.cross_candidates += 1
-                names = rom_renames(source_symbols, a["matched_source"] or "", pa, mine[b_id],
-                                    a["name"], b["name"], target_symbols)
-                if names is None or not a["matched_source"]:
-                    continue
-                header_b = self.net._context(proj["id"], b["unit"])["header"]
-                source = _declared(header, header_b, names, a["name"]) + apply(a["matched_source"], names)
-                if self._missed(b_id, source, project_id=proj['id']):
-                    continue
-                if job is not None:
-                    job.cross_tried += 1
-                if bounded:
-                    job.reuse_attempts += 1
-                report(job, 'Compiling candidate', game=other['name'], function=b['name'], donor=a['name'])
-                outcome, why = self._attempt_twin(agent, proj, a, b, source, origin=f" in {other['name']}", mapping=names)
-                with self.net.project_store(proj['id']).tx() as db:
-                    db.execute("INSERT INTO cross_game_attempts(project_id,function_id,source_project_id,"
-                               "source_function_id,outcome,reason,created_at) VALUES(?,?,?,?,?,?,?)",
-                               (proj["id"], b_id, other["id"], a["function_id"], outcome, why[:WHY_CHARS], time.time()))
-                    if outcome == "miss":
-                        db.execute("INSERT OR REPLACE INTO twin_misses(function_id, source_hash, project_id, at, why) "
-                                   "VALUES(?,?,?,?,?)", (b_id, self._miss_key(source), proj["id"], time.time(), why))
-                if outcome == "match":
-                    if bounded:
-                        job.reuse_matched += 1
-                        job.reuse_bytes += b["size"]
-                    matched += 1
-                    if job is not None:
-                        job.cross_matched += 1
-                    log.info("twins: %s matched from %s in %s", b["name"], a["name"], other["slug"])
-        return matched
+        return matched + fanout.matched
+
+    def _rom_trial(self, agent, proj, other, a, pa, b_id, mine, source_symbols, target_symbols, header, job):
+        """One same-code candidate from a ROM donor on one function; 1 if it matched."""
+        from .cross_fanout import count
+        from .cross_game_progress import report
+        from .free_candidates import exhausted
+        bounded = job is not None and hasattr(job, 'reuse_limit')
+        if (job is not None and job.stop.is_set()) or (bounded and exhausted(job)):
+            return 0
+        b = self.net.project_store(proj['id']).one("SELECT * FROM functions WHERE id=? AND status='open'", b_id)
+        if b is None or self.net.project_store(proj['id']).one("SELECT 1 FROM claims WHERE function_id=?", b_id):
+            return 0
+        count(job, cross_candidates=1)
+        names = rom_renames(source_symbols, a["matched_source"] or "", pa, mine[b_id],
+                            a["name"], b["name"], target_symbols)
+        if names is None or not a["matched_source"]:
+            return 0
+        header_b = self.net._context(proj["id"], b["unit"])["header"]
+        source = _declared(header, header_b, names, a["name"]) + apply(a["matched_source"], names)
+        if self._missed(b_id, source, project_id=proj['id']):
+            return 0
+        count(job, cross_tried=1, **({'reuse_attempts': 1} if bounded else {}))
+        report(job, 'Compiling candidate', game=other['name'], function=b['name'], donor=a['name'])
+        outcome, why = self._attempt_twin(agent, proj, a, b, source, origin=f" in {other['name']}", mapping=names)
+        with self.net.project_store(proj['id']).tx() as db:
+            db.execute("INSERT INTO cross_game_attempts(project_id,function_id,source_project_id,"
+                       "source_function_id,outcome,reason,created_at) VALUES(?,?,?,?,?,?,?)",
+                       (proj["id"], b_id, other["id"], a["function_id"], outcome, why[:WHY_CHARS], time.time()))
+            if outcome == "miss":
+                db.execute("INSERT OR REPLACE INTO twin_misses(function_id, source_hash, project_id, at, why) "
+                           "VALUES(?,?,?,?,?)", (b_id, self._miss_key(source), proj["id"], time.time(), why))
+        if outcome != "match":
+            return 0
+        count(job, cross_matched=1, **({'reuse_matched': 1, 'reuse_bytes': b["size"]} if bounded else {}))
+        log.info("twins: %s matched from %s in %s", b["name"], a["name"], other["slug"])
+        return 1
 
     @staticmethod
     def _compiler_key(compiler: dict) -> str:
@@ -1191,36 +1271,75 @@ class Twins:
         with self._index_lock:
             return self._index_project(proj)
 
-    def _index_project(self, proj) -> int:
+    INDEX_WRITE_BATCH = 200
+
+    def _apply_index_changes(self, project_id: int, deletes: list[int], upserts: list[tuple], *,
+                             batch_size: int = INDEX_WRITE_BATCH) -> int:
+        if not deletes and not upserts:
+            return 0
+        batch_size = max(1, batch_size)
+        store = self.net.project_store(project_id)
+        if len(deletes) + len(upserts) <= batch_size:
+            with store.tx() as db:
+                if deletes:
+                    db.executemany("DELETE FROM cross_game_index WHERE function_id=?", [(fid,) for fid in deletes])
+                if upserts:
+                    db.executemany("INSERT OR REPLACE INTO cross_game_index VALUES(?,?,?,?,?,?)", upserts)
+            return len(deletes) + len(upserts)
+        written = 0
+        for start in range(0, len(deletes), batch_size):
+            chunk = deletes[start:start + batch_size]
+            with store.tx() as db:
+                db.executemany("DELETE FROM cross_game_index WHERE function_id=?", [(fid,) for fid in chunk])
+            written += len(chunk)
+        for start in range(0, len(upserts), batch_size):
+            chunk = upserts[start:start + batch_size]
+            with store.tx() as db:
+                db.executemany("INSERT OR REPLACE INTO cross_game_index VALUES(?,?,?,?,?,?)", chunk)
+            written += len(chunk)
+        return written
+
+    def _index_project(self, proj, *, batch_size: int = INDEX_WRITE_BATCH) -> int:
         cfg = self.net.cfg(proj)
         # These predicates need presence, not source text. The detail view would
         # decompress every matched body just to count/reindex metadata.
-        counts = self.net.project_store(proj['id']).one("SELECT COUNT(*) AS n,MAX(matched_at) AS latest FROM main.functions "
-                                    "WHERE project_id=? AND status='matched' AND matched_source IS NOT NULL", proj["id"])
+        store = self.net.project_store(proj['id'])
+        counts = store.one("SELECT COUNT(*) AS n,MAX(matched_at) AS latest FROM main.functions "
+                           "WHERE project_id=? AND status='matched' AND matched_source IS NOT NULL", proj["id"])
         stamp = (self.net._layout_key(proj), self._compiler_key(cfg["compiler"]),
                  self._compiler_key({"ranges": cfg.get("compiler_ranges") or [],'functions':cfg.get('function_compilers') or {}}), counts["n"], counts["latest"])
         if self._index_stamps.get(proj["id"]) == stamp:
             return counts["n"]
         prints = self.prints(proj)
-        rows = self.net.project_store(proj['id']).all("SELECT id,name,vram,rom_offset,matched_at FROM main.functions WHERE project_id=? AND status='matched' "
-                                  "AND matched_source IS NOT NULL", proj["id"])
-        entries = [(r["id"], proj["id"], prints[r["id"]].key,
-                    self._compiler_key(compiler_for(cfg, r["vram"], r)), prints[r["id"]].size,
-                    r["matched_at"] or 0) for r in rows if r["id"] in prints and not prints[r["id"]].asm]
-        with self.net.project_store(proj['id']).tx() as db:
-            db.execute("DELETE FROM cross_game_index WHERE project_id=?", (proj["id"],))
-            db.executemany("INSERT INTO cross_game_index VALUES(?,?,?,?,?,?)", entries)
+        rows = store.all("SELECT id,name,vram,rom_offset,matched_at FROM main.functions WHERE project_id=? AND status='matched' "
+                         "AND matched_source IS NOT NULL", proj["id"])
+        desired = {
+            r["id"]: (r["id"], proj["id"], prints[r["id"]].key,
+                      self._compiler_key(compiler_for(cfg, r["vram"], r)), prints[r["id"]].size,
+                      float(r["matched_at"] or 0))
+            for r in rows if r["id"] in prints and not prints[r["id"]].asm
+        }
+        existing = {
+            r["function_id"]: (r["function_id"], r["project_id"], r["fingerprint"], r["compiler"], r["size"], float(r["matched_at"]))
+            for r in store.all("SELECT function_id,project_id,fingerprint,compiler,size,matched_at FROM cross_game_index WHERE project_id=?", proj["id"])
+        }
+        deletes = [fid for fid in existing if fid not in desired]
+        upserts = [entry for fid, entry in desired.items() if existing.get(fid) != entry]
+        self._apply_index_changes(proj["id"], deletes, upserts, batch_size=batch_size)
         self._index_stamps[proj["id"]] = stamp
-        return len(entries)
+        return len(desired)
 
     def index_function(self, proj, fid: int) -> None:
+        self.index_functions(proj, (fid,))
+
+    def index_functions(self, proj, fids, *, batch_size: int = INDEX_WRITE_BATCH) -> int:
         for snapshot in getattr(self, "_shared_discovery", {}).values():
             snapshot["at"] = 0  # new evidence is visible in the next bounded discovery pass
         if not self.net.is_rom(proj):
-            return
+            return 0
         with self._index_lock:
             try:
-                self._index_function(proj, fid)
+                return self._index_functions(proj, fids, batch_size=batch_size)
             except sqlite3.OperationalError as error:
                 if getattr(error,'sqlite_errorcode',0) & 255 not in (sqlite3.SQLITE_BUSY,sqlite3.SQLITE_LOCKED):
                     raise
@@ -1228,6 +1347,7 @@ class Twins:
                 # index_project before its next use; contention must not report a lost match.
                 self._index_stamps.pop(proj['id'],None)
                 log.info('twins: index refresh deferred for %s while the database is busy',proj['slug'])
+                return 0
 
     def clear_index(self, project_id: int) -> None:
         """An import replaced the function layout; discard signatures before they can be suggested."""
@@ -1236,17 +1356,51 @@ class Twins:
             self._index_stamps.pop(project_id, None)
 
     def _index_function(self, proj, fid: int) -> None:
-        row = self.net.project_store(proj['id']).one("SELECT id,name,vram,rom_offset,matched_at,status,matched_source FROM functions WHERE id=?", fid)
-        p = self.prints(proj).get(fid)
+        self._index_functions(proj, (fid,))
+
+    def _index_functions(self, proj, fids, *, batch_size: int = INDEX_WRITE_BATCH) -> int:
+        unique_fids = list(dict.fromkeys(fids))
+        if not unique_fids:
+            return 0
+        batch_size = max(1, batch_size)
+        store = self.net.project_store(proj['id'])
+        prints = self.prints(proj)
         cfg = self.net.cfg(proj)
-        with self.net.project_store(proj['id']).tx() as db:
-            if row is None or row["status"] != "matched" or not row["matched_source"] or p is None or p.asm or not cfg.get("compiler"):
-                db.execute("DELETE FROM cross_game_index WHERE function_id=?", (fid,))
+        rows = {}
+        existing = {}
+        for start in range(0, len(unique_fids), batch_size):
+            chunk_json = json.dumps(unique_fids[start:start + batch_size])
+            for r in store.all(
+                "SELECT id,name,vram,rom_offset,matched_at,status,"
+                "CASE WHEN matched_source IS NOT NULL AND matched_source != '' THEN 1 ELSE 0 END AS has_source "
+                "FROM main.functions WHERE id IN (SELECT value FROM json_each(?))",
+                chunk_json,
+            ):
+                rows[r["id"]] = r
+            for r in store.all(
+                "SELECT function_id,project_id,fingerprint,compiler,size,matched_at "
+                "FROM cross_game_index WHERE function_id IN (SELECT value FROM json_each(?))",
+                chunk_json,
+            ):
+                existing[r["function_id"]] = (
+                    r["function_id"], r["project_id"], r["fingerprint"], r["compiler"], r["size"], float(r["matched_at"])
+                )
+        deletes = []
+        upserts = []
+        has_compiler = bool(cfg.get("compiler"))
+        for fid in unique_fids:
+            row = rows.get(fid)
+            p = prints.get(fid)
+            if row is None or row["status"] != "matched" or not row["has_source"] or p is None or p.asm or not has_compiler:
+                if fid in existing:
+                    deletes.append(fid)
             else:
-                db.execute("INSERT OR REPLACE INTO cross_game_index VALUES(?,?,?,?,?,?)",
-                           (fid, proj["id"], p.key,
-                            self._compiler_key(compiler_for(cfg, row["vram"], row)), p.size,
-                            row["matched_at"] or 0))
+                entry = (fid, proj["id"], p.key,
+                         self._compiler_key(compiler_for(cfg, row["vram"], row)), p.size,
+                         float(row["matched_at"] or 0))
+                if existing.get(fid) != entry:
+                    upserts.append(entry)
+        return self._apply_index_changes(proj["id"], deletes, upserts, batch_size=batch_size)
 
     def cross_game_results(self, slug: str, *, all_matches=False) -> dict:
         """What exact transfers tried, including failures and where accepted C came from."""
@@ -1559,119 +1713,128 @@ class Twins:
         # through masked fingerprints that can describe many unrelated functions.
         exact_donors = ((a, True) for a in donors if a['id'] in theirs
                         and theirs[a['id']].raw_digest in identical)
-        for a, identical_only in chain(exact_donors, ((a, False) for a in donors)):
-            pa = theirs.get(a["id"])
-            if pa is None or pa.asm:
-                continue
-            found = list(wanted.get(pa.key, ()))
-            if not identical_only and pa.key in merged and not job.stop.is_set():
-                try:
-                    repaired = recover(self, proj, other, fp, a, pa, merged[pa.key], job)
-                except NetworkError as error:
-                    log.info("twins: unable to recover a boundary for %s: %s", a["name"], error)
-                    repaired = None
-                if repaired is not None:
-                    row, fingerprint = repaired
-                    mine[row['id']] = fingerprint
-                    wanted.setdefault(pa.key, []).append(row['id'])
-                    found.append(row['id'])
-            same_bytes = identical.get(pa.raw_digest, ())
-            candidates = same_bytes if identical_only else dict.fromkeys([*found, *relaxed.get(pa.key, ())])
-            for b_id in candidates:
-                if not identical_only and b_id in same_bytes:
-                    continue
-                if job is not None and (job.stop.is_set() or (bounded and (
-                        job.reuse_attempts >= job.reuse_limit or time.monotonic() >= job.reuse_deadline))):
-                    return matched
-                b = self.net.project_store(proj['id']).one("SELECT * FROM functions WHERE id=? AND status='open'", b_id)
-                if b is None or self.net.project_store(proj['id']).one("SELECT 1 FROM claims WHERE function_id=?", b_id):
-                    continue
-                if b["size"] != pa.size:  # A recovered boundary can shorten an entry from the initial index.
-                    continue
-                target = mine.get(b_id)
-                if target is None or target.key != pa.key:
-                    target = donor_relocations.donor_refs(pa, b, label) if pa.layout is not None else None
-                donor_name = pa.name or a["name"].split("@")[0]
-                names = renames(pa, target, donor_name, b["name"]) if target else None
-                overlay_names = donor_relocations.overlay_names(self.net, proj, b, pa, donor_name) if build else None
-                if names is None:
-                    names = overlay_names
-                if self.net.forks.is_asm(other, a):
-                    continue
-                unit = units.get(a['unit'])
-                settings = build.for_unit(unit) if unit is not None else None
-                replacement = build.replacement_source(unit, donor_name) if unit is not None else None
-                if names is None and not (settings or replacement):
-                    continue
-                original = self.net.forks._current_source(fp, a)
-                source = apply(original, names) if original and names is not None else None
-                private_source = settings and (original or (
-                    proj['arch'] == 'mips' and donor_unit.has_owned_definition(fp.root, unit, donor_name)))
-                if source is None and not (replacement or private_source):
-                    continue
-                # Let the compiled object's relocations drive private verification when
-                # static mapping is ambiguous. Generic source reuse still needs a mapping.
-                trial_names = names if names is not None else {}
-                known_miss = source is not None and self._missed(b_id, source, project_id=proj['id'])
-                if known_miss and not (settings or replacement):
-                    continue
-                if job is not None:
-                    job.cross_candidates += 1
-                    job.cross_tried += 1
-                if bounded:
-                    job.reuse_attempts += 1
-                if manual:
+        checked_lock = threading.Lock()
+        from .cross_fanout import Fanout, count
+
+        def trial(a, pa, b_id, identical_only):
+            """One candidate from donor `a` on function `b_id`; 1 if it matched. Runs in the stage's fan-out."""
+            if job is not None and (job.stop.is_set() or (bounded and (
+                    job.reuse_attempts >= job.reuse_limit or time.monotonic() >= job.reuse_deadline))):
+                return 0
+            b = self.net.project_store(proj['id']).one("SELECT * FROM functions WHERE id=? AND status='open'", b_id)
+            if b is None or self.net.project_store(proj['id']).one("SELECT 1 FROM claims WHERE function_id=?", b_id):
+                return 0
+            if b["size"] != pa.size:  # A recovered boundary can shorten an entry from the initial index.
+                return 0
+            target = mine.get(b_id)
+            if target is None or target.key != pa.key:
+                target = donor_relocations.donor_refs(pa, b, label) if pa.layout is not None else None
+            donor_name = pa.name or a["name"].split("@")[0]
+            names = renames(pa, target, donor_name, b["name"]) if target else None
+            overlay_names = donor_relocations.overlay_names(self.net, proj, b, pa, donor_name) if build else None
+            if names is None:
+                names = overlay_names
+            if self.net.forks.is_asm(other, a):
+                return 0
+            unit = units.get(a['unit'])
+            settings = build.for_unit(unit) if unit is not None else None
+            replacement = build.replacement_source(unit, donor_name) if unit is not None else None
+            if names is None and not (settings or replacement):
+                return 0
+            original = self.net.forks._current_source(fp, a)
+            source = apply(original, names) if original and names is not None else None
+            private_source = settings and (original or (
+                proj['arch'] == 'mips' and donor_unit.has_owned_definition(fp.root, unit, donor_name)))
+            if source is None and not (replacement or private_source):
+                return 0
+            # Let the compiled object's relocations drive private verification when
+            # static mapping is ambiguous. Generic source reuse still needs a mapping.
+            trial_names = names if names is not None else {}
+            known_miss = source is not None and self._missed(b_id, source, project_id=proj['id'])
+            if known_miss and not (settings or replacement):
+                return 0
+            count(job, cross_candidates=1, cross_tried=1, **({'reuse_attempts': 1} if bounded else {}))
+            if manual:
+                with checked_lock:
                     checked[b_id].add(a['id'])
-                report(job, 'Compiling candidate', game=other['name'], function=b['name'], donor=a['name'])
-                outcome, why = 'skip', ''
-                fallback = None
-                if settings or replacement:
-                    try:
+            report(job, 'Compiling candidate', game=other['name'], function=b['name'], donor=a['name'])
+            outcome, why = 'skip', ''
+            fallback = None
+            if settings or replacement:
+                try:
+                    outcome, why = donor_build.verify(
+                        self.net, proj, b, other, a, trial_names, settings, agent, job, build.headers,
+                        **({'replacement': replacement} if replacement else {}))
+                    if outcome == 'miss' and overlay_names is not None and overlay_names != names and not job.stop.is_set():
                         outcome, why = donor_build.verify(
-                            self.net, proj, b, other, a, trial_names, settings, agent, job, build.headers,
-                            **({'replacement': replacement} if replacement else {}))
-                        if outcome == 'miss' and overlay_names is not None and overlay_names != names and not job.stop.is_set():
-                            outcome, why = donor_build.verify(
-                                self.net, proj, b, other, a, overlay_names, settings, agent, job, build.headers)
-                        if outcome != 'match' and unit is not None and not job.stop.is_set():
-                            fallback_settings = build.fallback_for_unit(unit, settings)
-                            if fallback_settings:
-                                alternate, detail = donor_build.verify(
-                                    self.net, proj, b, other, a, trial_names, fallback_settings, agent, job,
-                                    build.headers)
-                                if alternate == 'match' or not why:
-                                    outcome, why = alternate, detail
-                        if outcome == 'miss' and identical_only and why.startswith(donor_build.LENGTH_MISS):
-                            for alternate_settings, alternate_body in donor_build.optimization_trials(settings, replacement):
-                                if job.stop.is_set():
-                                    break
-                                alternate, detail = donor_build.verify(
-                                    self.net, proj, b, other, a, trial_names, alternate_settings, agent, job,
-                                    build.headers, replacement=alternate_body)
-                                if alternate == 'match':
-                                    outcome, why = alternate, f'Alternate donor optimization: {detail}'
-                                    break
-                    except (NetworkError, OSError, ValueError) as error:
-                        outcome, why = 'skip', str(error)
-                if outcome != 'match' and source is not None and not known_miss and not (job and job.stop.is_set()):
-                    fallback, detail = self._attempt_twin(
-                        agent, proj, a, b, source, origin=f" in {other['name']}", mapping=names)
-                    if fallback == 'match' or not why:
-                        outcome, why = fallback, detail
-                with self.net.project_store(proj['id']).tx() as db:
-                    db.execute("INSERT INTO cross_game_attempts(project_id,function_id,source_project_id,"
-                               "source_function_id,outcome,reason,created_at) VALUES(?,?,?,?,?,?,?)",
-                               (proj["id"], b_id, other["id"], a["id"], outcome, why[:WHY_CHARS], time.time()))
-                    if fallback == "miss":
-                        db.execute("INSERT OR REPLACE INTO twin_misses(function_id,source_hash,project_id,at,why) "
-                                   "VALUES(?,?,?,?,?)", (b_id, self._miss_key(source), proj["id"], time.time(), detail))
-                if outcome == "match":
-                    if bounded:
-                        job.reuse_matched += 1
-                        job.reuse_bytes += b["size"]
-                    matched += 1
-                    if job is not None:
-                        job.cross_matched += 1
+                            self.net, proj, b, other, a, overlay_names, settings, agent, job, build.headers)
+                    if outcome != 'match' and unit is not None and not job.stop.is_set():
+                        fallback_settings = build.fallback_for_unit(unit, settings)
+                        if fallback_settings:
+                            alternate, detail = donor_build.verify(
+                                self.net, proj, b, other, a, trial_names, fallback_settings, agent, job,
+                                build.headers)
+                            if alternate == 'match' or not why:
+                                outcome, why = alternate, detail
+                    if outcome == 'miss' and identical_only and why.startswith(donor_build.LENGTH_MISS):
+                        for alternate_settings, alternate_body in donor_build.optimization_trials(settings, replacement):
+                            if job.stop.is_set():
+                                break
+                            alternate, detail = donor_build.verify(
+                                self.net, proj, b, other, a, trial_names, alternate_settings, agent, job,
+                                build.headers, replacement=alternate_body)
+                            if alternate == 'match':
+                                outcome, why = alternate, f'Alternate donor optimization: {detail}'
+                                break
+                except (NetworkError, OSError, ValueError) as error:
+                    outcome, why = 'skip', str(error)
+            if outcome != 'match' and source is not None and not known_miss and not (job and job.stop.is_set()):
+                fallback, detail = self._attempt_twin(
+                    agent, proj, a, b, source, origin=f" in {other['name']}", mapping=names)
+                if fallback == 'match' or not why:
+                    outcome, why = fallback, detail
+            with self.net.project_store(proj['id']).tx() as db:
+                db.execute("INSERT INTO cross_game_attempts(project_id,function_id,source_project_id,"
+                           "source_function_id,outcome,reason,created_at) VALUES(?,?,?,?,?,?,?)",
+                           (proj["id"], b_id, other["id"], a["id"], outcome, why[:WHY_CHARS], time.time()))
+                if fallback == "miss":
+                    db.execute("INSERT OR REPLACE INTO twin_misses(function_id,source_hash,project_id,at,why) "
+                               "VALUES(?,?,?,?,?)", (b_id, self._miss_key(source), proj["id"], time.time(), detail))
+            if outcome != "match":
+                return 0
+            count(job, cross_matched=1, **({'reuse_matched': 1, 'reuse_bytes': b["size"]} if bounded else {}))
+            return 1
+        with Fanout(job, purpose='Cross-game imported same-code trials', project=proj['slug']) as fanout:
+            for a, identical_only in chain(exact_donors, ((a, False) for a in donors)):
+                pa = theirs.get(a["id"])
+                if pa is None or pa.asm:
+                    continue
+                found = list(wanted.get(pa.key, ()))
+                if not identical_only and pa.key in merged and not job.stop.is_set():
+                    fanout.drain()  # recovering a boundary changes functions the running trials may judge
+                    try:
+                        repaired = recover(self, proj, other, fp, a, pa, merged[pa.key], job)
+                    except NetworkError as error:
+                        log.info("twins: unable to recover a boundary for %s: %s", a["name"], error)
+                        repaired = None
+                    if repaired is not None:
+                        row, fingerprint = repaired
+                        mine[row['id']] = fingerprint
+                        wanted.setdefault(pa.key, []).append(row['id'])
+                        found.append(row['id'])
+                same_bytes = identical.get(pa.raw_digest, ())
+                candidates = same_bytes if identical_only else dict.fromkeys([*found, *relaxed.get(pa.key, ())])
+                for b_id in candidates:
+                    if not identical_only and b_id in same_bytes:
+                        continue
+                    if job is not None and (job.stop.is_set() or (bounded and (
+                            job.reuse_attempts >= job.reuse_limit or time.monotonic() >= job.reuse_deadline))):
+                        break
+                    fanout.submit(b_id, functools.partial(trial, a, pa, b_id, identical_only))
+                else:
+                    continue
+                break
+        matched += fanout.matched
         if build and proj['arch'] == 'mips' and not job.stop.is_set():
             from . import imported_literals
 

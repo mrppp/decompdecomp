@@ -26,6 +26,130 @@ def fixture(words=BODY,cuts=(0,12,32),order='big'):
     return image,functions,[Segment('code',0,len(image),BASE)]
 
 
+@pytest.mark.parametrize('case', ['return', 'branch', 'changed', 'different_bytes', 'no_transfer'])
+def test_restore_shared_original_delay_slot(case):
+    from decompnet.rom.automatic_boundaries import _restore_original_delay_slots
+
+    transfer = {'return': 0x03e00008, 'branch': 0x10400001}.get(case, 0x03e00008)
+    if case == 'no_transfer':
+        transfer = 0x24020001
+    image, functions, _ = fixture([0x27bdffe8, transfer, 0x27bd0018], cuts=(0, 12))
+    original = functions[0]
+    short = replace(original, lines=original.lines[:2])
+    if case == 'changed':
+        short = replace(short, lines=[replace(short.lines[0], word=0), short.lines[1]])
+    if case == 'different_bytes':
+        image = image[:8] + bytes(4)
+    result = _restore_original_delay_slots([short], {(original.rom, original.vram): original}, image, 'big')
+    assert result[0].size == (12 if case in ('return', 'branch') else 8)
+
+
+@pytest.mark.parametrize('case', ['store', 'escape', 'call', 'mismatch', 'store_address', 'branch_escape', 'delay',
+                                  'exception'])
+def test_indexed_store_reference_is_only_data_when_address_does_not_escape(case):
+    from decompnet.rom.automatic_boundaries import _indexed_store_references
+
+    # lui $at, %hi(entry); addu $at, $at, $v0; sb $v1, %lo(entry)($at)
+    words = [0, 0x3c018000, 0x00220821, 0xa0232000, 0x03e00008, 0]
+    if case == 'escape':
+        words[4] = 0x00202025  # or $a0, $at, $zero
+    elif case == 'call':
+        words[4] = 0x0c000800
+    elif case == 'store_address':
+        words[3] = 0xac212000  # sw $at, %lo(entry)($at)
+    elif case == 'branch_escape':
+        words[4:] = [0x10000001, 0, 0x00202025, 0x03e00008, 0]
+    elif case == 'delay':
+        words[0] = 0x0c000800  # the high half could escape through the call
+    elif case == 'exception':
+        words[4] = 0x0000000c  # syscall can transfer register state to a handler
+    image, functions, _ = fixture(words, cuts=(0, len(words)*4))
+    fn = functions[0]
+    fn.lines[1] = replace(fn.lines[1], operands='$at, %hi(entry)')
+    fn.lines[3] = replace(fn.lines[3], operands='$v1, %lo(other)($at)' if case == 'mismatch'
+                          else '$v1, %lo(entry)($at)')
+    found = _indexed_store_references(fn)
+    assert bool(found) == (case == 'store')
+    if found:
+        assert found == {4: {'entry'}, 12: {'entry'}}
+
+
+@pytest.mark.parametrize('case', ['other_bank', 'escape', 'same_bank'])
+def test_shared_slot_indexed_store_does_not_invent_callable_entry(case, monkeypatch):
+    from decompnet.rom import automatic_boundaries
+
+    words = [0x27bdffe8, 0xafbf0014, 0x0c000800, 0x24040001, 0x8fbf0014, 0x03e00008, 0x27bd0018,
+             0, 0x3c018000, 0x00220821, 0xa0231010]
+    if case == 'escape':
+        words.append(0x00202025)  # the computed address can escape in $a0
+    words += [0x03e00008, 0]
+    image, functions, _ = fixture(words, cuts=(0, 16, 28, len(words)*4))
+    head, tail, caller = functions
+    if case != 'same_bank':
+        caller.segment = 'caller'
+        caller.vram = BASE + 0x1000
+        caller.lines = [replace(line, vram=caller.vram + line.rom - caller.rom) for line in caller.lines]
+    caller.lines[1] = replace(caller.lines[1], operands=f'$at, %hi({tail.name})')
+    caller.lines[3] = replace(caller.lines[3], operands=f'$v1, %lo({tail.name})($at)')
+    segments = ([Segment('code', 0, len(image), BASE)] if case == 'same_bank' else
+                [Segment('code', 0, 28, BASE), Segment('caller', 28, len(image), caller.vram)])
+    monkeypatch.setattr(automatic_boundaries, 'shared_slot_calls', lambda *args: ([], [segments[0]]))
+    result = repair(functions, [], image, consoles.get('n64'), segments)
+    protected = case != 'other_bank'
+    assert any(fn.rom == tail.rom for fn in result) == protected
+    assert next(fn for fn in result if fn.rom == head.rom).size == (16 if protected else 28)
+
+
+@pytest.mark.parametrize('case', ['valid', 'different slot', 'one sibling', 'head call', 'body call', 'computed head',
+                                  'head pointer', 'explicit', 'competing mapping', 'non-code data', 'bad sibling',
+                                  'limited trace'])
+def test_callback_slot_recovers_a_scheduled_frame_entry_without_claiming_padding(case, monkeypatch):
+    from decompnet.rom import callback_prefix
+
+    recover = callback_prefix.recover
+    if case == 'limited trace':
+        read = callback_prefix.read
+        monkeypatch.setattr(callback_prefix, 'read', lambda *args, **kwargs: read(*args, **kwargs) | {'limited': True})
+
+    body = [0x27bdffe8,0xafbf0014,0,0x8fbf0014,0x03e00008,0x27bd0018]
+    sibling = [0x8f8503d4, *body]
+    head = [0xf85c0537,0x2925fc9e,0x8f8503d0]
+    sibling_one = BASE+44
+    sibling_two = BASE+72
+    targets = [BASE+16,sibling_one,sibling_two]
+    slots = [0xd34,0xd30 if case == 'different slot' else 0xd34,0xd34]
+    if case == 'one sibling': targets[-1] = BASE+0x400
+    caller = []
+    for target,slot in zip(targets,slots):
+        caller += [0x3c028000,0x24420000 | (target & 0xffff),0xaf820000 | slot]
+    if case == 'computed head':
+        caller += [0x3c028000,0x24421008,0xaf820d40]
+    if case in ('head call','body call'):
+        target = BASE+(8 if case == 'head call' else 20)
+        caller += [0x0c000000 | ((target >> 2) & 0x3ffffff),0]
+    caller += [0x03e00008,0]
+    words = [0x03e00008,0,*head,*body,*sibling,*sibling,*caller]
+    if case == 'bad sibling': words[18] = 0x27bdffd8
+    end = len(words)*4
+    image,functions,segments = fixture(words,cuts=(0,8,20,44,72,100,end))
+    if case == 'head pointer': image += (BASE+8).to_bytes(4,'big')
+    if case == 'competing mapping': segments.append(Segment('other',0,len(image),BASE))
+    data = [DataSymbol('existing',BASE+8,8,4,'data')] if case == 'non-code data' else []
+    explicit = {BASE+8} if case == 'explicit' else set()
+    result = recover(functions,data,image,consoles.get('n64'),segments,explicit)
+    found = [fn for fn in result if fn.vram == BASE+16]
+    assert bool(found) == (case == 'valid')
+    if found:
+        assert found[0].size == 28
+        assert any(symbol.rom == 8 and symbol.size == 8 and symbol.boundary_proven for symbol in data)
+        integrated_data = []
+        integrated = repair(functions, integrated_data, image, consoles.get('n64'), segments)
+        assert any(fn.vram == BASE+16 and fn.size == 28 for fn in integrated)
+        assert any(symbol.rom == 8 and symbol.size == 8 for symbol in integrated_data)
+    else:
+        assert any(fn.vram == BASE+8 and fn.size == 12 for fn in result)
+
+
 @pytest.mark.parametrize('case', ['padding', 'pointer', 'interior_pointer', 'called_padding', 'not_called_next',
                                   'not_loop', 'data', 'different_delay'])
 def test_unentered_transfers_after_a_called_self_loop_are_alignment(case):
@@ -304,11 +428,54 @@ def test_an_alignment_hole_stays_out_of_pieces_that_do_not_join():
     assert [(f.vram,f.size) for f in result]==[(BASE,12),(BASE+16,16)]
 
 
+def test_partition_rejects_a_function_start_inside_an_unowned_gap():
+    from decompnet.rom.automatic_boundaries import _owned_partition
+
+    _, functions, _ = fixture(BODY[:3] + [0] + BODY[4:], cuts=(0, 12, 32))
+    functions[1] = replace(functions[1], vram=BASE+16, rom=16, lines=functions[1].lines[1:])
+    assert _owned_partition(functions, {0, 12, 16, 32}, {(12, 16)}) == [(0, 12), (16, 32)]
+    assert _owned_partition(functions, {0, 12, 20, 32}, set()) is None
+
+
 def test_a_piece_whose_frame_comes_after_scheduled_loads_joins_its_tail():
     words=[0x03e00008,0,0x3c028010,0x904202a0]+BODY  # a return, then loads ahead of the next frame
     image,functions,segments=fixture(words,cuts=(0,8,24,48))
     result=repair(functions,[],image,consoles.get('n64'),segments)
     assert [(f.vram,f.size) for f in result]==[(BASE,8),(BASE+8,40)]
+
+
+def test_called_global_initialization_before_frame_joins_its_closed_tail():
+    prefix = [0x3c018001, 0xac200100] * 6
+    body = [0x27bdffe8, 0xafbf0014, 0x0c000c00, 0,
+            0x8fbf0014, 0x03e00008, 0x27bd0018]
+    caller = [0x0c000000 | ((BASE >> 2) & 0x3ffffff), 0, 0x03e00008, 0]
+    words = prefix + body + caller
+    image, functions, segments = fixture(words, cuts=(0, 60, 76, 92))
+    result = repair(functions, [], image, consoles.get('n64'), segments)
+    assert [(f.rom, f.size) for f in result] == [(0, 76), (76, 16)]
+    words[-4] = 0
+    image, functions, segments = fixture(words, cuts=(0, 60, 76, 92))
+    result = repair(functions, [], image, consoles.get('n64'), segments)
+    assert not any(f.rom == 0 and f.size == 76 for f in result)
+    # A recursive call plus an external jump is not an independent caller.
+    words[len(prefix)+2] = 0x0c000000 | ((BASE >> 2) & 0x3ffffff)
+    words[-4] = 0x08000000 | ((BASE >> 2) & 0x3ffffff)
+    image, functions, segments = fixture(words, cuts=(0, 60, 76, 92))
+    result = repair(functions, [], image, consoles.get('n64'), segments)
+    assert not any(f.rom == 0 and f.size == 76 for f in result)
+
+
+def test_called_load_before_frame_joins_closed_scheduled_switch():
+    words = [0x8f8204b4, 0x27bdffe8, 0xafbf0014,
+             0x2c430002, 0x1060000b, 0x00021880, 0x3c048000, 0x24841100,
+             0x00641021, 0x8c430000, 0x00600008, 0,
+             0x10000003, 0, 0, 0, 0x8fbf0014, 0x03e00008, 0x27bd0018,
+             0x0c000000 | ((BASE >> 2) & 0x3ffffff), 0, 0x03e00008, 0]
+    image, functions, segments = fixture(words, cuts=(0, 4, 76, 92))
+    image += bytes(0x100-len(image)) + (BASE+48).to_bytes(4, 'big') + (BASE+64).to_bytes(4, 'big')
+    segments.append(Segment('table', 0x100, 0x108, BASE+0x100))
+    result = repair(functions, [], image, consoles.get('n64'), segments)
+    assert [(fn.rom, fn.size) for fn in result] == [(0, 76), (76, 16)]
 
 
 @pytest.mark.parametrize('independent_call', [False, True])
@@ -439,6 +606,25 @@ def test_segment_prefix_with_saved_register_switch_is_recovered_as_data(case):
     else:
         assert result==functions
         assert not data
+
+
+@pytest.mark.parametrize('case',['valid','entry','bad_prefix','bad_target'])
+def test_constant_prefix_before_validated_switch_is_data(case):
+    start = BASE+24
+    prefix = [0x30000001 if case=='bad_prefix' else 0x30000000,0,0,0,
+              start+44, BASE+0x300 if case=='bad_target' else start+52]
+    call = 0x0c000000 | (((BASE+0x200)>>2)&0x3ffffff)
+    code = [0x3c158000,0x26b51010,call,0,0x2c620002,0x10400007,0x00031080,
+            0x00551021,0x8c420000,0x00400008,0,0x03e00008,0,0x03e00008,0]
+    image,functions,segments = fixture(prefix+code,cuts=(0,24,84))
+    symbols = [f'entry = 0x{BASE:08X}; // type:func'] if case=='entry' else ()
+    data=[]
+    result=repair(functions,data,image,consoles.get('n64'),segments,symbols=symbols)
+    if case=='valid':
+        assert [(fn.rom,fn.size) for fn in result]==[(24,60)]
+        assert [(row.rom,row.size,row.kind) for row in data]==[(0,16,'data'),(16,8,'jtbl')]
+    else:
+        assert result==functions
 
 
 @pytest.mark.parametrize('protected',[False,True])
@@ -574,6 +760,71 @@ def test_multiword_alignment_between_a_return_and_an_aligned_frame(protect, fill
     symbols = [f'entry = 0x{BASE+12:08X};'] if protect else ()
     result = repair(functions, [], image, consoles.get('n64'), segments, symbols=symbols)
     assert [fn.rom for fn in result] == ([0,8,16] if protect else [0,16])
+
+
+@pytest.mark.parametrize('independent', [False, True])
+def test_audio_payload_pointer_does_not_protect_alignment(independent):
+    import struct
+
+    from decompassets.n64 import bolt
+
+    words = [0x03e00008, 0, 0x24087fff, 0x256b0001]+BODY
+    image, functions, segments = fixture(words, cuts=(0,8,16,len(words)*4))
+    address = (BASE+8).to_bytes(4, 'big')
+    sample = address+bytes(28)
+    bank = b''.join(struct.pack('>BBHII', 2, 4, 22050, len(sample), 0)+sample for _ in range(3))
+    header = b'BOLT'+bytes((1, 2, 3, 0, 4, 5, 100, 1))+bytes(4)
+    archive = (header+bolt.ENTRY.pack(8, 0, 0, 1, len(bank), 32, 0)
+               +bolt.ENTRY.pack(8, 0, 0, 25, len(bank), 48, 1)+bank)
+    image += archive+(address if independent else b'')
+    result = repair(functions, [], image, consoles.get('n64'), segments)
+    assert any(fn.rom == 8 for fn in result) == independent
+
+
+@pytest.mark.parametrize('protect', ['none', 'literal', 'branch', 'internal_branch', 'materialized'])
+def test_closed_self_loop_tail_keeps_independent_entries(protect):
+    from collections import defaultdict
+
+    from decompnet.rom.automatic_boundaries import _closed_loop_tails
+
+    loop = 0x08000000 | ((BASE+4) >> 2 & 0x3ffffff)
+    words = [0x27bdffe8, loop, 0, 0x0c000000 | ((BASE+20) >> 2 & 0x3ffffff), *BODY,
+             0x03e00008, 0]
+    if protect == 'materialized':
+        words += [0x3c088000, 0x2508100c]
+    image, functions, _ = fixture(words, cuts=(0,16,48,len(words)*4))
+    if protect == 'literal':
+        image += (BASE+12).to_bytes(4, 'big')
+    references = defaultdict(set, {BASE: {(48, 'code')}})
+    if protect == 'branch':
+        references[BASE+12].add((48, 'code'))
+    if protect == 'internal_branch':
+        references[BASE+12].add((4, 'code'))
+    result, removed = _closed_loop_tails(functions,image,'big',consoles.get('n64'),lambda _: (0,''),
+                                         set(),references,{BASE+16},[])
+    assert result[0].size == (12 if protect == 'none' else 16)
+    assert removed == ({12} if protect == 'none' else set())
+
+
+def test_closed_self_loop_tail_follows_swallowed_callback():
+    from collections import defaultdict
+
+    from decompnet.rom.automatic_boundaries import _closed_loop_tails
+
+    jump = lambda address: 0x08000000 | ((address >> 2) & 0x3ffffff)  # noqa: E731
+    words = [0x27bdffe8, jump(BASE+4), 0, 0x27bdffe8, jump(BASE+16), 0,
+             0x0c000000 | ((BASE+36) >> 2 & 0x3ffffff), 0, *BODY,
+             0x3c088000, 0x2508100c, 0x03e00008, 0]
+    image, functions, _ = fixture(words,cuts=(0,32,64,len(words)*4))
+    refs = defaultdict(set, {BASE: {(64, 'code')}})
+    result, removed = _closed_loop_tails(functions,image,'big',consoles.get('n64'),lambda _: (0,''),
+                                         set(),refs,{BASE+32},[])
+    assert result[0].size == 24 and removed == {24,28}
+    # An independent entry into the discarded words prevents the repair.
+    refs[BASE+24].add((64,'code'))
+    result, removed = _closed_loop_tails(functions,image,'big',consoles.get('n64'),lambda _: (0,''),
+                                         set(),refs,{BASE+32},[])
+    assert result[0].size == 32 and not removed
 
 
 @pytest.mark.parametrize('protect', [False, True])
@@ -731,6 +982,41 @@ def test_called_frame_after_repeated_double_at_the_start_of_a_mapping(named):
     symbols = [f'entry_mid = 0x{BASE+20:08X};'] if named else []
     result = repair(functions,[],image,consoles.get('n64'),segments,symbols=symbols)
     assert (20 in {fn.rom for fn in result}) == named
+
+
+def test_external_entries_only_reads_targets_within_adjacent_bodies():
+    from types import SimpleNamespace
+
+    from decompnet.rom.automatic_boundaries import _external_entries
+
+    class References(dict):
+        def __getitem__(self, address):
+            assert 100 <= address < 132
+            return super().__getitem__(address)
+
+    first = SimpleNamespace(vram=100, rom=1000)
+    last = SimpleNamespace(vram=116, rom=1016, size=16)
+    references = References({96: {(0, '')}, 104: {(1008, '')}, 108: {(0, '')},
+                             112: {(1028, ''), (1012, '')}, 132: {(0, '')}})
+    assert _external_entries(first, last, [92, 100, 124, 132], sorted(references), references) == {100, 108, 124}
+
+
+@pytest.mark.parametrize('named', [False, True])
+def test_called_frame_directly_after_repeated_double(named):
+    call = 0x0c000000 | ((BASE+32)>>2)&0x3ffffff
+    words = [call, 0, 0, 0, 0x400921fb, 0x54442d18, 0x400921fb, 0x54442d18, *BODY]
+    image, all_functions, _ = fixture(words, cuts=(0, 16, 28, 32, 64))
+    functions = [all_functions[i] for i in (0, 2, 3)]
+    segments = [Segment('entry', 0, 28, BASE), Segment('code', 28, 64, BASE+28)]
+    symbols = [f'entry_mid = 0x{BASE+28:08X};'] if named else []
+    result = repair(functions, [], image, consoles.get('n64'), segments, symbols=symbols)
+    assert (28 in {fn.rom for fn in result}) == named
+    # The same call can come from boot assembly outside the function list.
+    from decompnet.rom.automatic_boundaries import leading_repeated_double
+    assert leading_repeated_double(functions[1], functions[2], image, 'big', segments, set())
+    changed = bytearray(image)
+    changed[:4] = bytes(4)
+    assert not leading_repeated_double(functions[1], functions[2], changed, 'big', segments, set())
 
 
 def test_independent_assembly_tail_is_retained_inside_a_closed_leaf():
@@ -1147,6 +1433,27 @@ def test_shared_assembly_return_wrapper_joins_all_three_parts():
     assert {d.vram for d in data} >= {BASE+12, BASE+28}
 
 
+@pytest.mark.parametrize('case', ['jump', 'no_jump', 'internal_jump', 'delay_jump', 'overlap'])
+def test_called_assembly_loop_ends_before_independently_jumped_entry(case):
+    loop = [0x912c0000, 0x256bffff, 0x1d60fffd, 0x25290001, 0x03e00008, 0]
+    continuation = [0x240b0003, 0x0c000000 | ((BASE+16) >> 2 & 0x3ffffff), 0,
+                    0x03e00008, 0]
+    source = [0x0c000000 | ((BASE+16) >> 2 & 0x3ffffff), 0,
+              0x08000000 | ((BASE+40) >> 2 & 0x3ffffff), 0]
+    if case == 'no_jump':
+        source[2] = 0
+    if case == 'internal_jump':
+        source[2] = 0
+        continuation[0] = 0x08000000 | ((BASE+40) >> 2 & 0x3ffffff)
+    if case == 'delay_jump':
+        source[1] = 0x10000001
+    image, functions, segments = fixture(source+loop+continuation, cuts=(0, 16, 60))
+    if case == 'overlap':
+        segments.append(Segment('ambiguous', 0, len(image), BASE))
+    result = repair(functions, [], image, consoles.get('n64'), segments)
+    assert any(fn.vram == BASE+40 for fn in result) == (case == 'jump')
+
+
 @pytest.mark.parametrize('case', ['valid', 'no_back_edge', 'bad_target', 'external', 'data'])
 def test_backward_loop_preserves_the_callable_entry(case):
     from decompnet.rom.automatic_boundaries import backward_loop_entry
@@ -1297,7 +1604,7 @@ def test_stale_code_copy_between_return_and_called_frame(case):
     assert ((ghost.rom, ghost.vram) in found) == (case in ('stale', 'table_source'))
 
 
-def test_stale_copy_requires_one_consistent_relocation():
+def test_stale_copy_requires_identical_instructions():
     from decompnet.rom.automatic_boundaries import _same_stale_instructions
 
     old = [0xafbf0034, 0x0c014000, 0xafb00030, 0x24040005, 0x27a50010, 0x0c016a90,
@@ -1305,10 +1612,65 @@ def test_stale_copy_requires_one_consistent_relocation():
     new = [0xafbf0034, 0x0c0140e0, 0xafb00030, 0x24040005, 0x27a50010, 0x0c016b70,
            0x00003021, 0x27a40010, 0x3c068008, 0x24c676d8, 0x0c013f90, 0x27a5002c]
     image = b''.join(word.to_bytes(4, 'big') for word in old+new)
+    assert not _same_stale_instructions(image, 0, len(old)*4, len(old)*4, 'big')
+    image = b''.join(word.to_bytes(4, 'big') for word in old+old)
     assert _same_stale_instructions(image, 0, len(old)*4, len(old)*4, 'big')
     new[9] += 4
     image = b''.join(word.to_bytes(4, 'big') for word in old+new)
     assert not _same_stale_instructions(image, 0, len(old)*4, len(old)*4, 'big')
+
+
+def test_stale_copy_does_not_equate_distinct_callees():
+    from decompnet.rom.automatic_boundaries import _same_stale_instructions
+
+    first = [0x3c028006, 0x8c420120, 0x27bdffe8, 0x10400003, 0xafbf0010,
+             0x0c000500, 0, 0x8fbf0010, 0x03e00008, 0x27bd0018]
+    second = first.copy()
+    second[5] = 0x0c000506
+    image = b''.join(word.to_bytes(4,'big') for word in first+second)
+    assert not _same_stale_instructions(image, 0, len(first)*4, len(first)*4, 'big')
+
+
+@pytest.mark.parametrize('case', ['delayed', 'branch_before_frame', 'different_register', 'open_next',
+                                  'incoming', 'pointer', 'uncalled_next'])
+def test_stale_copy_before_called_delayed_frame(case):
+    from collections import defaultdict
+
+    from decompnet.rom.automatic_boundaries import stale_code_copies
+
+    prior = [0x27bdffe8] + [0x24840001+i for i in range(13)] + [0x03e00008, 0x27bd0018]
+    next_body = [0x3c0e8008, 0x8dce2ccc, *BODY]
+    if case == 'branch_before_frame': next_body[1] = 0x10000001
+    if case == 'different_register': next_body[1] = 0x8dcf2ccc
+    if case == 'open_next': next_body[-2] = 0
+    image, functions, segments = fixture(prior + prior[3:11] + next_body + BODY,
+                                          cuts=(0, 64, 96, 136, 168))
+    ghost = functions[1]
+    references = defaultdict(set)
+    for target in (functions[0].vram, functions[2].vram):
+        references[target].add((len(image), 'code'))
+        image += (0x0c000000 | (target >> 2 & 0x3ffffff)).to_bytes(4, 'big')
+    if case == 'incoming': references[ghost.vram+4].add((0, 'code'))
+    if case == 'pointer': image += ghost.vram.to_bytes(4, 'big')
+    calls = {functions[0].vram, functions[2].vram}
+    if case == 'uncalled_next': calls.remove(functions[2].vram)
+    found = stale_code_copies(functions, image, 'big', consoles.get('n64'), segments,
+                              lambda fn: (0, ''), set(), references, calls, [])
+    assert ((ghost.rom, ghost.vram) in found) == (case == 'delayed')
+
+
+def test_stale_copy_exposed_by_closing_previous_function():
+    prior = [0x27bdffe8] + [0x24840001+i for i in range(13)] + [0x03e00008, 0x27bd0018]
+    next_body = [0x3c0e8008, 0x8dce2ccc, *BODY]
+    call = lambda address: 0x0c000000 | ((address >> 2) & 0x3ffffff)
+    words = prior + prior[3:11] + next_body + BODY + [call(BASE), 0, call(BASE+96), 0, 0x03e00008, 0]
+    image, functions, segments = fixture(words, cuts=(0, 96, 136, 168, 192))
+    data = []
+    result = repair(functions, data, image, consoles.get('n64'), segments)
+    assert any(fn.vram == BASE and fn.size == 64 for fn in result)
+    assert not any(fn.vram == BASE+64 for fn in result)
+    assert any(fn.vram == BASE+96 for fn in result)
+    assert any(item.vram == BASE+64 and item.size == 32 and item.boundary_proven for item in data)
 
 
 def test_code_table_names_only_contiguous_distinct_starts_outside_code():
@@ -1321,3 +1683,82 @@ def test_code_table_names_only_contiguous_distinct_starts_outside_code():
     assert not _code_table_entries(functions, image + packed[:8], 'big', segments)
     assert not _code_table_entries(functions, image + packed[:4]*3, 'big', segments)
     assert not _code_table_entries(functions, image + packed, 'big', [Segment('all', 0, len(image)+12, BASE)])
+
+
+@pytest.mark.parametrize('case', ['invalid delay', 'valid delay', 'independent caller'])
+def test_undefined_branch_in_link_delay_does_not_cut_another_body(case):
+    # A conditional link with another branch in its delay slot cannot establish a defined call target.
+    target = BASE+28
+    bad_link = 0x04f10000 | (((target-(BASE+4))//4) & 0xffff)
+    words = [bad_link, 0x1000ffff if case != 'valid delay' else 0, 0x1000ffff, 0, *BODY]
+    if case == 'independent caller':
+        words += [0x0c000000 | ((target >> 2) & 0x3ffffff),0,0x03e00008,0]
+    image, functions, segments = fixture(words, cuts=(0,12,16,28,48,len(words)*4) if len(words)*4>48 else (0,12,16,28,48))
+    result = repair(functions, [], image, consoles.get('n64'), segments)
+    head = next(fn for fn in result if fn.rom == 16)
+    assert head.size == (32 if case == 'invalid delay' else 12)
+
+
+@pytest.mark.parametrize('case', ['valid', 'wrong_slot', 'missing_restore', 'entered_gap', 'entered_tail', 'gap_data', 'terminal_jump', 'terminal_break', 'tail_jump', 'out_of_frame'])
+def test_saved_stack_body_retains_independently_entered_restore(case):
+    from decompnet.rom.automatic_boundaries import saved_stack_shared_tail
+
+    registers = (16, 17, 18, 19, 20, 31)
+    stores = [0xaf000000 | (29 << 21) | (reg << 16) | (i*4) for i, reg in enumerate(registers)]
+    loads = [0x8c000000 | (29 << 21) | (reg << 16) | (i*4) for i, reg in enumerate(registers)]
+    head = [0x27bdffc0, *stores, 0x3c018001, 0xac3d0100, 0x0320f809, 0]
+    tail = [0x3c028001, 0x8c420104 if case == 'wrong_slot' else 0x8c420100,
+            0, 0x0040e821, *loads, 0x03e00008, 0x27bd0040]
+    if case == 'missing_restore':tail[4] ^= 4
+    if case == 'terminal_jump':head[-2] = 0x08000400
+    if case == 'terminal_break':head[-1] = 0x0000000d
+    if case == 'tail_jump':tail[5] = 0x08000400
+    if case == 'out_of_frame':
+        head[1] = (head[1] & ~0xffff) | 0x40
+        tail[4] = (tail[4] & ~0xffff) | 0x40
+    gap = [1 if case == 'gap_data' else 0]
+    cuts = (0, len(head)*4, (len(head)+1)*4, (len(head)+1+len(tail))*4)
+    image, functions, segments = fixture(head+gap+tail, cuts=cuts)
+    first, _, last = functions
+    entered = {last.vram}
+    if case == 'entered_gap':entered.add(first.vram+first.size)
+    if case == 'entered_tail':entered.add(last.vram+4)
+    assert saved_stack_shared_tail(first, last, image, 'big', segments, entered, []) == (case == 'valid')
+
+
+@pytest.mark.parametrize('case', ['valid', 'pointer', 'branch', 'extra_copy', 'changed', 'gap_data', 'uncalled', 'unclosed'])
+def test_distant_identical_fragment_requires_closed_called_donor(monkeypatch, case):
+    from decompnet.rom import automatic_boundaries, split
+
+    image = bytearray(0x3000)
+    prefix = bytes.fromhex('03e00008 00000000')
+    fragment = b''.join((0x24020001+i).to_bytes(4, 'big') for i in range(8))
+    frame = bytes.fromhex('27bdffe0 afbf001c 8fbf001c 03e00008 27bd0020')
+    donor_prefix = bytes.fromhex('27bdffe0 afbf001c')
+    donor_suffix = bytes.fromhex('8fbf001c 03e00008 27bd0020')
+    image[:8] = prefix
+    image[16:48] = fragment
+    image[48:68] = frame
+    donor_at = 0x1000
+    donor = donor_prefix + fragment + donor_suffix
+    image[donor_at:donor_at+len(donor)] = donor
+    image[0x800:0x804] = (0x0c000000 | (((BASE+48)>>2)&0x3ffffff)).to_bytes(4, 'big')
+    image[0x804:0x808] = (0x0c000000 | (((BASE+0x1000)>>2)&0x3ffffff)).to_bytes(4, 'big')
+    if case == 'pointer':image[0x810:0x814] = (BASE+16).to_bytes(4, 'big')
+    if case == 'extra_copy':image[0x2000:0x2020] = fragment
+    if case == 'changed':image[donor_at+8] ^= 1
+    if case == 'gap_data':image[8] = 1
+    first = split.function_from_bytes('first', bytes(image[:8]), 0, BASE, 'a')
+    part = split.function_from_bytes('part', bytes(image[16:48]), 16, BASE+16, 'a')
+    following = split.function_from_bytes('following', bytes(image[48:68]), 48, BASE+48, 'a')
+    body = split.function_from_bytes('donor', bytes(image[donor_at:donor_at+len(donor)]), donor_at, BASE+donor_at, 'b')
+    segments = [Segment('a', 0, 68, BASE), Segment('b', donor_at, donor_at+len(donor), BASE+donor_at)]
+    owner = lambda fn: (0 if fn.segment == 'a' else 1, '')
+    calls = {following.vram, body.vram} if case != 'uncalled' else {following.vram}
+    refs = {following.vram: {(0x800, 'caller')}, body.vram: {(0x804, 'caller')}}
+    if case == 'branch':refs[part.vram] = {(0x700, 'other')}
+    monkeypatch.setattr(automatic_boundaries, 'called_extent',
+                        lambda image, start, *a, **k: 0 if case == 'unclosed' else following.size if start == 48 else body.size)
+    result = automatic_boundaries.distant_stale_fragments([first, part, following, body], bytes(image), 'big',
+                                                         consoles.get('n64'), segments, owner, set(), refs, calls, [])
+    assert result == ({(part.rom, part.vram)} if case == 'valid' else set())

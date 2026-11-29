@@ -40,8 +40,21 @@
     </div>
   </div>
   <div class="nav-scroll">
-    <p class="nav-label">Projects</p>
-    <input class="nav-filter" id="navFilter" type="search" placeholder="Filter projects" aria-label="Filter projects" autocomplete="off" hidden>
+    <p class="nav-label">Projects<span id="navCount" role="status"></span></p>
+    <div class="nav-controls" id="navControls" hidden>
+      <input class="nav-filter" id="navFilter" type="search" placeholder="Filter projects" aria-label="Filter projects" autocomplete="off">
+      <div class="nav-sort ghost icon">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1 3h8v1.5H1zm0 4h6v1.5H1zm0 4h4v1.5H1zm10-8h1.5v8.2l2-2 1.1 1.1-3.9 3.9-3.9-3.9 1.1-1.1 2.1 2.1z"/></svg>
+        <select id="navSort" aria-label="Sort projects">
+          <option value="az">A–Z</option>
+          <option value="za">Z–A</option>
+          <option value="newest">Newest</option>
+          <option value="oldest">Oldest</option>
+          <option value="progress-desc">Progress ↓</option>
+          <option value="progress-asc">Progress ↑</option>
+        </select>
+      </div>
+    </div>
     <div class="nav-projects" id="navProjects"><p class="nav-empty">None yet: drop in a game.</p></div>
   </div>
   <div class="nav-foot">
@@ -559,6 +572,12 @@
       <div class="pad">
         <p>Explore the whole image to find data, see which functions reference it and record what the evidence suggests.</p>
         <div class="row"><button class="ghost small-btn" id="romStop" type="button" hidden>Stop</button><button class="ghost small-btn" id="romReload" type="button">Refresh</button></div>
+        <details class="deep-advanced" id="romSceneSettings" hidden><summary>Explore a later scene</summary>
+          <p>Run your game with a controller sequence to find assets used beyond the opening screens.</p><div class="deep-advanced-fields">
+          <label class="field"><span>Run for (seconds of game time)</span><input id="romSceneSeconds" type="number" min="1" max="600" value="600"><small>1–600 seconds; the run is faster than watching it.</small></label>
+          <label class="field"><span>Controller sequence</span><textarea id="romSceneInput" rows="3" spellcheck="false" placeholder="600:START,608:,1200:A,1208:"></textarea><small>Use retrace:buttons, with an empty event to release buttons. Supports A, B, START, directions, C buttons, and SX=n / SY=n.</small></label>
+          <div class="row deep-advanced-actions"><button class="primary small-btn" id="romSceneScan" type="button">Scan later scene</button></div>
+        </div></details>
         <div id="romWork" role="status"></div>
         <p id="romSummary" role="status"></p><p id="romStale" class="err-msg" hidden>The imported layout changed. Scan again before inspecting regions or saving notes.</p>
         <canvas id="romMap" class="rom-image-map" role="img" aria-label="ROM byte map. Use the region table below for keyboard access."></canvas>
@@ -613,7 +632,7 @@
         </div>
         <div id="romAudioPanel" role="tabpanel" aria-labelledby="romAudioTab" tabindex="0" hidden>
           <p class="small muted" id="romAudioContext"></p>
-            <p>Browse detected samples and prepare a WAV preview, then press Play to listen. Music sequences, pitch, mixing and loops are not rendered.</p>
+            <p>Browse detected samples and supported music sequences, then prepare a WAV preview and press Play. Music previews approximate pitch, mixing and loops.</p>
           <div class="rom-asset-fields"><label class="field"><span>Find samples, banks or functions</span><input type="search" id="romAudioFilter"></label><label class="field"><span>Codec</span><select id="romAudioCodec"></select></label><label class="field"><span>Preview rate for banks without a stored rate (1000–192000 Hz)</span><input id="romAudioRate" type="number" min="1000" max="192000" value="22050"></label></div>
           <p class="small muted">A marked table match is static evidence, not proof of runtime use. No recorded references does not mean unused. Previews are capped at 30 seconds / 4 MiB.</p>
           <button id="romAudioStop" type="button" class="ghost small-btn" hidden>Stop preparing audio</button><pre id="romAudioWork" class="joblog" hidden></pre><div id="romAudioResult" aria-live="polite"></div>
@@ -814,10 +833,14 @@
     <section class="panel local-search-card" id="crossGamePanel" hidden>
       <header class="panel-head local-search-head">
         <div class="local-search-title"><h2><button type="button" class="transfer-toggle" id="crossGameToggle" aria-expanded="true" aria-controls="crossGameBody"><span aria-hidden="true" class="transfer-chevron"></span>Matches from other games</button></h2><span class="local-search-state" id="crossGameState" role="status">Ready to search</span></div>
-        <div class="row"><button type="button" class="primary small-btn" id="crossGameRun">Start search</button><button type="button" id="crossGameStop" class="primary small-btn" hidden>Stop</button></div>
+        <div class="row"><button class="ghost small-btn" id="crossGameOptions" type="button" aria-haspopup="dialog" title="Search options"><span class="sr-only">Search options </span><span id="crossGameOptionsSummary">Automatic CPU</span> <span aria-hidden="true">↗</span></button><button type="button" class="primary small-btn" id="crossGameRun">Start search</button><button type="button" id="crossGameStop" class="primary small-btn" hidden>Stop</button></div>
       </header>
       <div id="crossGameBody" class="pad local-search-body">
         <p class="local-search-intro">Try matching code from your other games and local SDKs. Autopilot pauses while the search runs.</p>
+        <div class="all-games-sweep" id="allGamesSweep">
+          <div class="row"><p class="small muted grow"><b>Fast, every game:</b> try code already matched in one of your games on the identical functions of all your games at once. Exact code only; misses already tried are skipped.</p><button type="button" class="ghost small-btn" id="allGamesSweepRun">Match identical code in all games</button><button type="button" class="ghost small-btn" id="allGamesSweepStop" hidden>Stop</button></div>
+          <div id="allGamesSweepWork" hidden><p id="allGamesSweepStatus" class="small muted" role="status"></p><details class="transfer-technical"><summary>Technical output</summary><pre class="joblog" id="allGamesSweepLog"></pre></details></div>
+        </div>
         <div class="deep-dashboard">
           <div class="transfer-summary" id="crossGameSummary"></div>
           <p class="small muted" id="crossGameEmpty">No searches yet.</p>

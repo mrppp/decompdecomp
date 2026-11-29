@@ -1,5 +1,7 @@
 """Saved review decisions are evidence, never a new function status."""
 import copy
+import json
+import sqlite3
 
 import pytest
 
@@ -30,6 +32,26 @@ def test_reviews_persist_and_refresh_only_for_identical_image_and_extent(tmp_pat
     assert changed['candidates'][0]['review']['state']=='unreviewed'
     with pytest.raises(NetworkError,match='expired'):reviews.review(net,'demo',key,'dismissed','not this image')
     assert not net.store.all('SELECT * FROM functions')
+
+
+@pytest.mark.parametrize('paged', [False, True])
+@pytest.mark.parametrize('site_key', ['direct_call_site', 'indirect_call_site'])
+def test_execution_candidates_use_the_complete_current_report_and_respect_dismissals(tmp_path, monkeypatch, paged, site_key):
+    net, pid, report = fixture(tmp_path)
+    monkeypatch.setattr(reviews, 'PAGED_THRESHOLD', 0 if paged else 1000)
+    evidence = {'vram': 0x80002000, 'executed': True, site_key: 0x80003000, 'execution_retrace': 10}
+    report['candidates'] = [dict(rom_offset=16 + i * 4, vram=4096 + i * 4, gap_start=16, gap_end=48,
+                                 extent_bytes=4, runtime_locations=[evidence]) for i in range(3)]
+    saved = reviews.record(net, pid, report, bytes(64))
+    dismissed = saved['candidates'][1]['review_id']
+    reviews.review(net, 'demo', dismissed, 'dismissed', 'Not this bank.')
+    assert len(reviews.execution_candidates(net, pid)) == 2
+    pending = saved['candidates'][2]['review_id']
+    reviews.review(net, 'demo', pending, 'needs_investigation', 'Check the caller.')
+    assert len(reviews.execution_candidates(net, pid)) == 1
+    with net.project_store(pid).tx() as db:
+        db.execute('UPDATE projects SET config=? WHERE id=?', (json.dumps({'segments': [{'changed': True}]}), pid))
+    assert reviews.execution_candidates(net, pid) == []
 
 
 def test_decisions_need_evidence_validate_notes_and_are_project_scoped(tmp_path):
@@ -71,14 +93,68 @@ def test_cancelled_report_does_not_replace_saved_audit(tmp_path):
     assert saved['gaps'] == first['gaps']
 
 
-def test_runtime_checkpoints_are_scoped_to_image_and_layout(tmp_path):
+def test_large_reports_page_reviews_and_preserve_decisions_across_storage_formats(tmp_path,monkeypatch):
+    net,pid,report=fixture(tmp_path)
+    monkeypatch.setattr(reviews,'PAGED_THRESHOLD',2)
+    old=reviews.record(net,pid,copy.deepcopy(report),bytes(1024))
+    first=old['candidates'][0]['review_id']
+    reviews.review(net,'demo',first,'dismissed','Verified as a data table.')
+    report['candidates'] += [dict(rom_offset=32+i*4,vram=4100+i*4,gap_start=16,gap_end=256,extent_bytes=4) for i in range(110)]
+    result=reviews.record(net,pid,copy.deepcopy(report),bytes(1024))
+    assert result['paged'] and result['candidate_count']==111 and result['eligible_count']==110
+    assert len(result['candidates'])==50
+    assert reviews.page(net,pid,1)['page']==1
+    assert len(reviews.page(net,pid,2)['candidates'])==10
+    shown=reviews.page(net,pid,0,True)
+    assert shown['eligible_count']==111 and shown['candidates'][0]['review']['state']=='dismissed'
+    assert reviews.unresolved(net,pid,reviews.load(net,pid))==110
+    rid=shown['candidates'][1]['review_id']
+    assert reviews.review(net,'demo',rid,'confirmed_code','Verified caller.',compact=True)['candidate']['review']['state']=='confirmed_code'
+    assert reviews.page(net,pid)['eligible_count']==109
+    again=reviews.record(net,pid,copy.deepcopy(report),bytes(1024))
+    assert again['eligible_count']==109
+    small={'candidates':[report['candidates'][0]],'gaps':1}
+    assert reviews.record(net,pid,small,bytes(1024))['candidates'][0]['review']['state']=='dismissed'
+
+
+def test_cancelled_large_report_keeps_previous_report(tmp_path,monkeypatch):
+    net,pid,report=fixture(tmp_path)
+    first=reviews.record(net,pid,copy.deepcopy(report),bytes(64))
+    monkeypatch.setattr(reviews,'PAGED_THRESHOLD',0)
+    calls=0
+    def check():
+        nonlocal calls
+        calls+=1
+        if calls==4:raise RuntimeError('Stopped')
+    with pytest.raises(RuntimeError,match='Stopped'):
+        reviews.record(net,pid,copy.deepcopy(report),bytes(64),check=check)
+    assert reviews.page(net,pid)==first
+
+
+def test_large_report_does_not_depend_on_single_sqlite_value_limit(tmp_path):
+    net,pid,report=fixture(tmp_path)
+    report['candidates']=[dict(rom_offset=i*4,vram=4096+i*4,gap_start=0,gap_end=10000,extent_bytes=4)
+                          for i in range(1100)]
+    assert len(json.dumps(report))>50000
+    store=net.project_store(pid)
+    previous=store.conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH,50000)
+    try:
+        result=reviews.record(net,pid,report,bytes(5000))
+        assert result['candidate_count']==1100
+        assert len(reviews.page(net,pid,21)['candidates'])==50
+    finally:
+        store.conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH,previous)
+
+
+@pytest.mark.parametrize('site_key', ['direct_call_site', 'indirect_call_site'])
+def test_runtime_checkpoints_are_scoped_to_image_and_layout(tmp_path, site_key):
     net,pid,_=fixture(tmp_path)
-    item={'rom_start':16,'rom_end':80,'vram':4096,'executed':True,'execution_retrace':58,'direct_call_site':8192}
+    item={'rom_start':16,'rom_end':80,'vram':4096,'executed':True,'execution_retrace':58,site_key:8192}
     checkpoint=reviews.runtime_checkpoint(net,pid,'layout',bytes(128))
     assert checkpoint(item) is None
     checkpoint(item,save=True)
     assert reviews.runtime_checkpoint(net,pid,'layout',bytes(128))(item)=={
-        'executed':True,'execution_retrace':58,'direct_call_site':8192}
+        'executed':True,'execution_retrace':58,site_key:8192}
     assert reviews.runtime_checkpoint(net,pid,'changed',bytes(128))(item) is None
     assert reviews.runtime_checkpoint(net,pid,'layout',b'x'*128)(item) is None
     assert checkpoint({**item,'vram':4100}) is None

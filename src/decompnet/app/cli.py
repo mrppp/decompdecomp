@@ -254,11 +254,23 @@ def _start(args,home,internal,state_file,log,restarted,headless):
             window.tell_desktop(f"{edition.NAME} can't start its MCP gateway", message)
         return 1
 
+    warnings = []
+
+    def gateway_warning(message):
+        log.warning("%s", message)
+        print(message, file=sys.stderr, flush=True)
+        warnings.append(message)
+
     try:
-        with step("Finding or installing the agents' MCP gateway"):
-            executable = mcp_gateway.startup_program()
+        with step("Checking the agents' MCP gateway"):
+            executable = mcp_gateway.startup_program(warn=gateway_warning)
     except (OSError, RuntimeError, ValueError) as error:
         return gateway_error(error)
+
+    if executable is not None:
+        os.environ["DECOMP_ACTIVE_MCP_GATEWAY"] = str(executable.resolve())
+    if warnings and not headless and window.wanted():
+        window.tell_desktop(f"{edition.NAME} gateway update", "\n\n".join(warnings))
 
     sock = _listen(restarted["port"] if restarted else args.port, exact=bool(restarted) or headless)
     port = sock.getsockname()[1]
@@ -287,7 +299,7 @@ def _start(args,home,internal,state_file,log,restarted,headless):
             with step("Starting the agents' MCP gateway"):
                 reader = tool_reader.start(net, internal, {"secret": secret, "port": port} if window_reads else None)
                 gateway = mcp_gateway.start(port, internal / "logs" / "mcp-gateway.log", internal / "mcp-gateway.port",
-                                            reader=reader, window=window_reads, executable=executable)
+                                            reader=reader, window=window_reads, window_secret=secret, executable=executable)
         except (OSError, RuntimeError, ValueError) as error:
             if reader is not None:
                 reader.stop()
@@ -322,6 +334,8 @@ def _start(args,home,internal,state_file,log,restarted,headless):
     ready()
     from . import native_library
     native_library.compiler.start()  # the rest of the repair library, in the background
+    from . import rt64_autobuild
+    rt64_autobuild.build.start()  # macOS: the RT64 adapter for N64ModernRuntime's Play, once per change
     try:
         Server(server_config(app), quit_app).run(sockets=[sock])
     except Exception:  # quit_app ends the process at once: say why first, or the app just vanishes
