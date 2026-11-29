@@ -11,6 +11,36 @@ from ...arch.mips_code_recovery import MAX_BYTES, called_extent, leaf_extent
 from ...rom.split import Segment
 
 
+def executed_bodies(image, candidates):
+    """Select closed bodies captured at a verified direct or indirect call target."""
+    result = set()
+    for row in candidates:
+        if not isinstance(row, dict):
+            continue
+        start, size = row.get('rom_offset'), row.get('extent_bytes')
+        if (row.get('direct_flow_closed') is not True or type(start) is not int or type(size) is not int
+                or start < 0 or start % 4 or size < 64 or size % 4 or start + size > len(image)):
+            continue
+        prefix = image[start:start + 64]
+        if image.find(prefix) != start or image.find(prefix, start + 1) >= 0:
+            continue
+        for location in row.get('runtime_locations') or ():
+            if not isinstance(location, dict):
+                continue
+            address, site, retrace = (location.get('vram'), location.get('direct_call_site', location.get('indirect_call_site')),
+                                      location.get('execution_retrace'))
+            if (location.get('executed') is not True or type(address) is not int or type(site) is not int
+                    or type(retrace) is not int or retrace < 0 or address % 4 or site % 4
+                    or not 0x80000400 <= address < address + size <= 0x80800000
+                    or not 0x80000400 <= site < 0x80800000):
+                continue
+            if (called_extent(image, start, start + size, address, cpu='vr4300') == size
+                    or leaf_extent(image, start, start + size, address, cpu='vr4300') == size):
+                result.add((start, start + size, address))
+    return sorted(body for body in result if not any(other != body and other[0] < body[1] and body[0] < other[1]
+                                                     for other in result))
+
+
 def observe(root, cfg, image, segments, functions, log, *, candidates=(), checkpoint=None):
     """Sample runtime locations and scoped callers without changing the project."""
     from . import emulator, loaded_code
@@ -81,6 +111,14 @@ def observe(root, cfg, image, segments, functions, log, *, candidates=(), checkp
                             item['execution_retrace'] = hit.vi
                             if call_site := _return_call_site(ram, getattr(hit, 'ra', 0), address):
                                 item['direct_call_site'] = call_site
+                            else:
+                                try:
+                                    state = emulator.read_recording(capture / f'{address:08X}_0')
+                                    call_site = _indirect_call_site(ram, getattr(hit, 'ra', 0), address, state.gpr)
+                                except (OSError, ValueError, IndexError):
+                                    call_site = None
+                                if call_site:
+                                    item['indirect_call_site'] = call_site
                         # An incomplete run or missing capture cannot establish a negative.
                         if checkpoint and (ram is not None or (not hit and not trace.timed_out
                                                               and trace.vis >= 1800)):
@@ -118,6 +156,22 @@ def _return_call_site(ram, return_address, target):
     word = int.from_bytes(ram[offset:offset + 4], 'big')
     destination = ((address + 4) & 0xf0000000) | ((word & 0x03ffffff) << 2)
     return address if word >> 26 == 3 and destination == target else None
+
+
+def _indirect_call_site(ram, return_address, target, registers):
+    """Accept a JALR only when its unchanged source register held the captured entry address."""
+    if type(return_address) is not int or return_address < 8 or return_address % 4:
+        return None
+    address = (return_address - 8) & 0xffffffff
+    offset = address & 0x1fffffff
+    if offset + 8 > len(ram):
+        return None
+    word, delay = struct.unpack_from('>II', ram, offset)
+    source, destination = (word >> 21) & 31, (word >> 11) & 31
+    if (word >> 26 != 0 or word & 63 != 9 or word & 0x001f07c0 or destination != 31 or source in (0, 31)
+            or delay != 0 or source >= len(registers) or registers[source] & 0xffffffff != target):
+        return None
+    return address
 
 
 def located(rom, candidates, dumps, *, check=lambda: None, progress=lambda _: None):
@@ -275,5 +329,42 @@ def inherited_scope(body, segments):
     scope = next(iter(scopes))
     if any(s.vram < vram + hi - lo and vram < s.vram + s.rom_end - s.rom_start
            and s.exclusive_ram_id != scope for s in segments):
+        return ''
+    return scope
+
+
+def separate_runtime_scope(body, segments, runtime_banks, config):
+    """Keep an observed bank out of Splat's global span when an overlay lies between them."""
+    lo, hi, address = body
+    if not any(a <= lo < hi <= b and address - lo == vram - a for a, b, vram in runtime_banks):
+        return ''
+    raw = config.get('segments', [])
+    global_ranges = []
+    for index, segment in enumerate(raw):
+        if not isinstance(segment, dict) or segment.get('type') != 'code' or segment.get('exclusive_ram_id'):
+            continue
+        start, vram = segment.get('start'), segment.get('vram')
+        if type(start) is not int or type(vram) is not int:
+            return ''
+        ends = [s[0] if isinstance(s, list) and s else s.get('start') if isinstance(s, dict) else None
+                for s in raw[index + 1:]]
+        end = next((value for value in ends if type(value) is int), None)
+        if end is None:
+            return ''
+        global_ranges.append((vram, vram + end - start + int(segment.get('bss_size') or 0)))
+    if not global_ranges:
+        return ''
+    low, high = min(a for a, _ in global_ranges), max(b for _, b in global_ranges)
+    body_end = address + hi - lo
+    if address < high and low < body_end:
+        return ''
+    if any(s.vram < body_end and address < s.vram + s.rom_end - s.rom_start for s in segments):
+        return ''
+    expanded_low, expanded_high = min(low, address), max(high, body_end)
+    if not any(s.exclusive_ram_id and s.vram < expanded_high and expanded_low < s.vram + s.rom_end - s.rom_start
+               for s in segments):
+        return ''
+    scope = f'runtime_bank_{(address - lo) & 0xFFFFFFFF:08X}'
+    if any(s.exclusive_ram_id == scope for s in segments):
         return ''
     return scope

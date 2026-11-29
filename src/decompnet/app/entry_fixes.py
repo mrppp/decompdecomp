@@ -43,7 +43,9 @@ Each threshold was checked on real games: a matched function's extent is proven 
 one is a false positive. Over 30,339 matched functions of 36 N64 games (built with several compilers), read as if
 unmatched, none is flagged (41,252 of 93 N64 games with the lost-value, empty-function and retained-tail rules); on
 the game above 25 of the 28 are fixed, and the rest but one with those rules (docs/learnings/finding/automatic-boundary-fixes.md)."""
+import json
 import struct
+import subprocess
 from dataclasses import dataclass, field
 
 import rabbitizer
@@ -375,13 +377,48 @@ def decide(entries, *, big_endian=True, word_at=None, stored=frozenset(), review
         if fix is not None:
             found[e.name] = fix
     for before, after in zip(entries, entries[1:]):
-        if before.name in found or after.name in found:
+        if before.name in found or (after.name in found and found[after.name].confidence == 'auto'):
             continue
-        fix = (_shared_frame_prefix(before, after, pointed, shared, flow, stored, word, big_endian)
-               or _runs_on(before, after, pointed, shared, big_endian))
+        fix = _fallthrough_epilogue(before, after, pointed, shared, flow, stored, big_endian)
+        if fix is None and after.name not in found:
+            fix = (_shared_frame_prefix(before, after, pointed, shared, flow, stored, word, big_endian)
+                   or _runs_on(before, after, pointed, shared, big_endian))
         if fix:
             found[after.name] = fix
     return found
+
+
+def _fallthrough_epilogue(before, after, pointed, shared, flow, stored, big_endian):
+    """Join an unentered stack-restoring epilogue cut from a framed function."""
+    if ('matched' in (before.status, after.status) or before.vram + len(before.code) != after.vram):
+        return None
+    end = after.vram + len(after.code)
+    if any(a in shared for a in range(before.vram, end, 4)):
+        return None
+    if any(pointed.get(a)
+           or any(not before.vram <= source < end for source in flow.get(a, ()))
+           for a in range(after.vram, end, 4)):
+        return None
+    first, rest = _words(before.code, big_endian), _words(after.code, big_endian)
+    words = first + rest
+    if (len(first) < 2 or len(rest) < 3 or first[-1] >> 16 != 0x8fbf or rest[-2] != JR_RA
+            or _unconditional(first[-1]) or _unconditional(first[-2])
+            or not _frame_shape(words, 0) or _closed(words, before.vram, 0) != len(words)):
+        return None
+    # Require a saved register restored in the tail and the same return-address slot restored somewhere.
+    saved = {(w >> 16 & 31, w & 0xffff) for w in first
+             if w >> 26 == 43 and w >> 21 & 31 == 29 and w >> 16 & 31 in (*range(16, 24), 31)}
+    restored_tail = {(w >> 16 & 31, w & 0xffff) for w in rest if w >> 26 == 35 and w >> 21 & 31 == 29}
+    restored = {(w >> 16 & 31, w & 0xffff) for w in words if w >> 26 == 35 and w >> 21 & 31 == 29}
+    if not saved & restored_tail or not any(reg == 31 and (reg, slot) in restored for reg, slot in saved) or _handwritten(words, before.vram):
+        return None
+    # Checking each address against the whole image is expensive. Only do it
+    # for an otherwise proven epilogue, not every adjacent pair in the game.
+    if any(a in stored for a in range(after.vram, end, 4)):
+        return None
+    return Fix(after.name, after.vram, 'join_previous', before.vram, 'auto', [
+        f'{before.name} falls through into {after.name}, which restores a saved register and its stack frame.',
+        'No external reference or stored address enters the epilogue.'])
 
 
 def _shared_frame_prefix(before, after, pointed, shared, flow, stored, word, big_endian):
@@ -390,7 +427,8 @@ def _shared_frame_prefix(before, after, pointed, shared, flow, stored, word, big
             or before.vram + 4 != after.vram or word(before.vram-4) != JR_RA
             or not any((word(source) or 0) >> 26 == 3
                        for name, source in pointed.get(before.vram, ()) if name != before.name)
-            or any(a in pointed or a in stored
+            or any(any(name not in (before.name, after.name) or (word(source) or 0) >> 26 != 2
+                       for name, source in pointed.get(a, ()))
                    or any(source < before.vram or source >= after.vram + len(after.code)
                           for source in flow.get(a, ()))
                    for a in range(after.vram, after.vram + len(after.code), 4))
@@ -398,9 +436,20 @@ def _shared_frame_prefix(before, after, pointed, shared, flow, stored, word, big
         return None
     words = _words(before.code + after.code, big_endian)
     frame = _sp_step(words[0])
-    if (frame is None or frame >= 0 or len(words) < 4 or words[1] >> 16 != 0xafbf
+    # Some compilers save callee-saved registers before ra. The ra store must
+    # still precede every transfer, and a matching load must restore its slot.
+    prefix = []
+    for instruction in words[1:17]:
+        if _try(rabbitizer.Instruction(instruction).hasDelaySlot):
+            break
+        prefix.append(instruction)
+    saved = {w & 0xffff for w in prefix if w >> 16 == 0xafbf}
+    restored = {w & 0xffff for w in words if w >> 16 == 0x8fbf}
+    if (frame is None or frame >= 0 or len(words) < 4
+            or not any(offset % 4 == 0 and offset + 4 <= -frame for offset in saved & restored)
             or words[-2:] != [JR_RA, 0x27bd0000 | (-frame & 0xffff)]
-            or _closed(words, before.vram, 0) != len(words) or not _frame_shape(words, 0)):
+            or _closed(words, before.vram, 0) != len(words) or not _frame_shape(words, 0)
+            or any(a in stored for a in range(after.vram, after.vram + len(after.code), 4))):
         return None
     return Fix(after.name, after.vram, 'join_previous', before.vram, 'auto', [
         f'Calls enter 0x{before.vram:08X}, whose stack-frame instruction is also the preceding return delay slot.',
@@ -586,3 +635,64 @@ def _end(e, words, pointed, flow):
                        'two compiled functions, so it is left for review.')
         return Fix(e.name, S, 'split_end', E, confidence, evidence, warning)
     return None
+
+
+def decide_rust(entries, *, big_endian=True, rom_path=None, image=None, segments=(), reviewed=frozenset(), stored_addrs=None):
+    """Run `decomp-mcp-gateway entry-fixes` when available; return None on missing binary or error."""
+    from . import mcp_gateway
+    exe = mcp_gateway.program()
+    if exe is None:
+        return None
+    payload = {
+        'entries': [
+            {
+                'name': e.name,
+                'vram': e.vram,
+                'code_hex': e.code.hex(),
+                'relocs': [list(r) for r in e.relocs],
+                'status': e.status,
+            }
+            for e in entries
+            if len(e.code) >= 4
+        ],
+        'big_endian': bool(big_endian),
+        'segments': [
+            {'vram': s.vram, 'rom_start': s.rom_start, 'rom_end': s.rom_end}
+            for s in segments
+        ],
+        'reviewed': sorted(reviewed),
+    }
+    if rom_path is not None:
+        payload['rom_path'] = str(rom_path)
+    elif image is not None:
+        payload['image_hex'] = bytes(image).hex()
+    if stored_addrs is not None:
+        payload['stored_addrs'] = list(stored_addrs)
+    try:
+        proc = subprocess.run(
+            [str(exe), 'entry-fixes'],
+            input=json.dumps(payload),
+            text=True,
+            capture_output=True,
+            timeout=120,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    try:
+        raw = json.loads(proc.stdout)
+    except ValueError:
+        return None
+    return {
+        name: Fix(
+            name=item['name'],
+            vram=item['vram'],
+            kind=item['kind'],
+            at=item['at'],
+            confidence=item['confidence'],
+            evidence=item['evidence'],
+            warning=item['warning'],
+        )
+        for name, item in raw.items()
+    }

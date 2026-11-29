@@ -161,17 +161,23 @@ def refine(config, workdir, image, console, log=print, *, visited=None):
             probes.append((offset,target,row))
     # Quiet code: a framed body nobody calls or points at, inside a raw chunk, is accepted when it saves and restores
     # $ra and itself calls a function the project already has (loader_code's linked_frame). A data table seldom does.
-    entry_vrams={}
+    # A call outside this bank is useful evidence only when its address identifies
+    # one known entry; overlapping banks can otherwise make a caller ambiguous.
+    entry_vrams={};all_entries={}
     for fn in functions:
         entry_vrams.setdefault(fn.vram-fn.rom,set()).add(fn.vram)
+        all_entries[fn.vram] = all_entries.get(fn.vram, 0) + 1
+    unambiguous_entries = {address for address,count in all_entries.items() if count == 1}
     for start,end,segment,raw,_ in dropped:
         mapping=segment.vram-segment.rom_start
-        known_entries=entry_vrams.get(mapping,())
+        known_entries=entry_vrams.get(mapping,set()) | unambiguous_entries
         if not known_entries:continue
         for at in range(start,end-8,4):
             if not is_frame(int.from_bytes(rom[at:at+4],'big')) or (at,at+mapping,end) in visited:continue
             if any(at==o for o,_,_ in probes):continue
-            words=[int.from_bytes(rom[x:x+4],'big') for x in range(at,min(at+0x400,end),4)]
+            # Some valid functions restore $ra after the first KiB; the complete
+            # extent is still checked by the processor-specific validator below.
+            words=[int.from_bytes(rom[x:x+4],'big') for x in range(at,min(at+0x800,end),4)]
             if not ({w&0xffff for w in words if w&0xffff0000==0xafbf0000}&{w&0xffff for w in words if w&0xffff0000==0x8fbf0000}):continue
             if any(w>>26==3 and (((at+mapping)&0xF0000000)|((w&0x3FFFFFF)<<2)) in known_entries for w in words):
                 probes.append((at,at+mapping,next(r for r in dropped if r[0]<=at<r[1])))  # visited is set when probed
@@ -189,6 +195,21 @@ def refine(config, workdir, image, console, log=print, *, visited=None):
             accepted.append((offset,offset+size,row))
     # Competing called frames must not cut through each other.
     accepted=[a for a in accepted if not any(a is not b and a[0]<b[1] and b[0]<a[1] for b in accepted)]
+    # Splat can emit a call's continuation as a separate oversized target. If
+    # it has no independent reference, pinning both targets as source units
+    # would make the split permanent before boundary repair can inspect it.
+    continuations = set()
+    if console.arch == 'mips':
+        known_starts = {(fn.rom, fn.vram) for fn in known}
+        called = {offset for offset, _, _ in calls}
+        for fn in known:
+            end = fn.rom + fn.size
+            address = fn.vram + fn.size
+            if (len(fn.lines) >= 2 and fn.lines[-2].word >> 26 == 3
+                    and (end, address) in known_starts and end not in called
+                    and address not in transfers and 0 <= address < 0x100000000
+                    and address.to_bytes(4, 'big' if console.big_endian else 'little') not in rom):
+                continuations.add((end, address))
     changed=0
     anchored=set()
     for start,end,(_,_,segment,raw,sub) in accepted:
@@ -205,12 +226,14 @@ def refine(config, workdir, image, console, log=print, *, visited=None):
                     if not isinstance(part,list) or len(part)<2 or part[1]!='c':continue
                     limit=next((s[0] for s in raw['subsegments'][i+1:] if isinstance(s,list) and s),segment.rom_end)
                     if part[0]<=fn.rom<fn.rom+fn.size<=limit:
-                        cuts.add(fn.rom)
+                        if (fn.rom, fn.vram) not in continuations:
+                            cuts.add(fn.rom)
                         end = fn.rom+fn.size
                         # A new source unit beginning with a NOP can turn padding or a delay slot
                         # into a spurious one-word function. Preserve a separately known entry.
-                        if (rom[end:end+4] != bytes(4) or any(other.rom == end for other in known)
-                                or any(offset == end for offset, _, _ in calls)):
+                        if ((end, fn.vram+fn.size) not in continuations
+                                and (rom[end:end+4] != bytes(4) or any(other.rom == end for other in known)
+                                     or any(offset == end for offset, _, _ in calls))):
                             cuts.add(end)
                         break
         for at in sorted(cuts):
@@ -224,7 +247,7 @@ def refine(config, workdir, image, console, log=print, *, visited=None):
     notes=json.loads(note_path.read_text()) if note_path.is_file() else []
     if changed:
         config.write_text(yaml.safe_dump(cfg,sort_keys=False,default_flow_style=None),encoding='utf-8')
-        message=f'Recovered {len(accepted)} directly called framed entries from raw disassembler output; unmatched code still needs normal exact judging.'
+        message=f'Recovered {len(accepted)} framed entries with call evidence from raw disassembler output; unmatched code still needs normal exact judging.'
         log(message);notes.append(message)
     if len(probes)>MAX_CANDIDATES:
         notes.append(f'Mixed-code recovery reached its {MAX_CANDIDATES}-candidate pass limit; coverage remains incomplete.')
@@ -233,7 +256,7 @@ def refine(config, workdir, image, console, log=print, *, visited=None):
     return bool(changed)
 
 
-def detected_entries(workdir, image, console):
+def _detected_functions(workdir, image, console):
     """Keep every existing entry at its original ROM/RAM address and first instruction.
 
     New calls can split an initially merged body into several functions. Saved exact
@@ -241,13 +264,62 @@ def detected_entries(workdir, image, console):
     """
     from . import split
 
-    rom=(workdir/image).read_bytes();targets=set()
+    rom=(workdir/image).read_bytes();targets={}
     for path in (workdir/'asm/nonmatchings').glob('**/*.s'):
         fn=split.parse_function(path,path.parent.name,console.big_endian)
         if fn is None or fn.piece:continue
         split._complete_delay_slot(fn,rom,console.big_endian)
-        targets.add((fn.rom,fn.vram,fn.lines[0].word))
+        targets[(fn.rom,fn.vram,fn.lines[0].word)] = fn.size
     return targets
+
+
+def detected_entries(workdir, image, console):
+    return set(_detected_functions(workdir, image, console))
+
+
+def _anchor_lost_overlay_entries(config, missing, sizes):
+    """Retry scoped banks whose existing entries disappeared after a split elsewhere."""
+    from . import split
+
+    cfg = yaml.safe_load(config.read_text(encoding='utf-8'))
+    segments = split.segments_from_config_data(cfg)
+    changed = False
+    for key in sorted(missing):
+        rom, vram, _ = key
+        size = sizes[key]
+        owners = [s for s in segments if s.rom_start <= rom < rom + size <= s.rom_end
+                  and s.vram + rom - s.rom_start == vram]
+        if len(owners) != 1:
+            continue
+        owner = owners[0]
+        raw = next((s for s in cfg['segments'] if isinstance(s, dict) and s.get('name') == owner.name), None)
+        if not raw or not raw.get('exclusive_ram_id'):
+            continue
+        subs = raw.get('subsegments', [])
+        for index, sub in enumerate(subs):
+            if not isinstance(sub, list) or len(sub) < 3 or sub[1] != 'c':
+                continue
+            end = next((s[0] if isinstance(s, list) else s.get('start') for s in subs[index+1:]
+                        if (isinstance(s, list) and s) or (isinstance(s, dict) and s.get('start') is not None)),
+                       owner.rom_end)
+            if not sub[0] <= rom < rom + size <= end:
+                continue
+            for at in (rom, rom + size):
+                if at < owner.rom_end and not any(isinstance(s, list) and s and s[0] == at for s in subs):
+                    stem = f'{str(sub[2])[:170]}_anchor_{at:06X}'
+                    names = {s[2] for s in subs if isinstance(s, list) and len(s) > 2}
+                    name = stem
+                    suffix = 1
+                    while name in names:
+                        name = f'{stem}_{suffix}'
+                        suffix += 1
+                    subs.append([at, 'c', name])
+                    changed = True
+            break
+        subs.sort(key=lambda s: s[0] if isinstance(s, list) else s.get('start', owner.rom_end))
+    if changed:
+        config.write_text(yaml.safe_dump(cfg, sort_keys=False, default_flow_style=None), encoding='utf-8')
+    return changed
 
 
 def run(config, workdir, image, console, log=print):
@@ -258,13 +330,20 @@ def run(config, workdir, image, console, log=print):
     original_config=config.read_bytes()
     coverage_path=workdir/'analysis-coverage.json'
     original_notes=coverage_path.read_bytes() if coverage_path.is_file() else b'[]'
-    original_entries=None;visited=set();out=''
+    original_entries=None;original_sizes={};visited=set();out=''
     for turn in range(MAX_PASSES):
         if not refine(config,workdir,image,console,log,visited=visited):break
-        if original_entries is None:original_entries=detected_entries(workdir,image,console)
+        if original_entries is None:
+            original_sizes = _detected_functions(workdir, image, console)
+            original_entries = set(original_sizes)
         shutil.rmtree(workdir/'asm')  # generated output, before any saved project work is imported
         out+='\n'+split._splat(['split',config.name],workdir,log,timeout=REFINE_TIMEOUT)
-        if not original_entries<=detected_entries(workdir,image,console):
+        missing = original_entries - detected_entries(workdir,image,console)
+        if missing and _anchor_lost_overlay_entries(config, missing, original_sizes):
+            shutil.rmtree(workdir/'asm')
+            out+='\n'+split._splat(['split',config.name],workdir,log,timeout=REFINE_TIMEOUT)
+            missing = original_entries - detected_entries(workdir,image,console)
+        if missing:
             config.write_bytes(original_config)
             shutil.rmtree(workdir/'asm')
             out+='\n'+split._splat(['split',config.name],workdir,log,timeout=REFINE_TIMEOUT)

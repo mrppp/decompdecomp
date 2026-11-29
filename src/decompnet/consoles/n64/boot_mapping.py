@@ -76,7 +76,82 @@ def recover(config: Path, rom: bytes, found, log=print) -> bool:
     return True
 
 
-def extend_startup_trap(config: Path, rom: bytes, log=print) -> bool:
+def _cp0_trap(cfg, rom, at, vram, call, padding, callers):
+    """A startup trap and zero before a separate CP0 helper, with no outside entry."""
+    if not (not padding and vram not in callers and vram+4 not in callers and at+24 <= len(rom)
+            and tuple(struct.unpack_from('>4I', rom, at+8)) == (0x40849000, 0x40809800, 0x03e00008, 0)
+            and vram+24 <= ((vram-4) & 0xf0000000) | ((call & 0x3ffffff) << 2) < vram+0x100
+            and all(struct.pack('>I', address) not in rom for address in (vram, vram+4))):
+        return False
+    from ...arch.mips_references import references
+
+    return not any(target in (vram, vram+4) for segment in segments_from_config_data(cfg)
+                   if 0 <= segment.rom_start < segment.rom_end <= len(rom)
+                   for target, _, _ in references(rom,segment.rom_start,segment.rom_end,segment.vram))
+
+
+def _rsp_trap(cfg, rom, at, vram, call, padding, callers):
+    """A terminal boot trap immediately before a verified RSP graphics program."""
+    from .rsp_prefix import graphics_spans
+
+    if (padding >> 26 != 0x23 or not (padding >> 16) & 31 or vram in callers or vram+4 in callers
+            or any(struct.pack('>I', address) in rom for address in (vram, vram+4))
+            or not any(start == at+8 for start, _ in graphics_spans(rom))):
+        return False
+    from ...arch.mips_references import references
+
+    return not any(target in (vram, vram+4) for segment in segments_from_config_data(cfg)
+                   if 0 <= segment.rom_start < segment.rom_end <= len(rom)
+                   for target, _, _ in references(rom,segment.rom_start,segment.rom_end,segment.vram))
+
+
+def _table_trap(cfg, rom, at, vram, padding, callers, found=()):
+    """A terminal trap before a bounded code-pointer table and printable data."""
+    from ...arch.mips_references import references
+
+    if (padding or vram in callers or vram+4 in callers
+            or any(struct.pack('>I', address) in rom for address in (vram, vram+4))):
+        return False
+    segments = [s for s in segments_from_config_data(cfg) if 0 <= s.rom_start < s.rom_end <= len(rom)]
+    mappings = [(s.rom_start, s.rom_end, s.vram) for s in segments]
+    mappings += [(lo, hi, base) for lo, hi, base in found if 0 <= lo < hi <= len(rom)]
+    at_table = at + 8
+    pointers = []
+    while at_table + 4 <= len(rom) and len(pointers) < 64:
+        value = struct.unpack_from('>I', rom, at_table)[0]
+        if value & 3 or not any(base <= value < base + hi - lo for lo, hi, base in mappings):
+            break
+        pointers.append(value)
+        at_table += 4
+    if len(pointers) < 4 or len(set(pointers)) < 3:
+        return False
+    end = rom.find(b'\0', at_table, min(len(rom), at_table + 128))
+    if end < at_table + 8 or not all(32 <= b < 127 for b in rom[at_table:end]):
+        return False
+    return not any(target in (vram, vram+4) for lo, hi, base in mappings
+                   for target, _, _ in references(rom, lo, hi, base))
+
+
+def preserved_startup_trap(cfg, rom, offset, vram, size):
+    """Whether an old standalone trap is now part of the proven startup stub."""
+    entries = {s.get('name'):s for s in cfg['segments'] if isinstance(s, dict)}
+    entry, main = entries.get('entry'), entries.get('main')
+    if (size not in (4,8) or not entry or not main or main.get('start') != offset+8
+            or main.get('follows_vram') != 'entry' or entry.get('subsegments') != [[entry.get('start'),'hasm']]
+            or entry.get('vram',0)-entry.get('start',0) != vram-offset or offset < entry['start']+8
+            or offset+8 > len(rom)):
+        return False
+    call, delay, trap, padding = struct.unpack_from('>4I',rom,offset-8)
+    if call >> 26 != 3 or delay or trap & 0xfc00003f != 0xd:
+        return False
+    words = [word for word, in struct.iter_unpack('>I',rom[entry['start']:offset])]
+    callers = set(jal_targets(words,entry['vram']))
+    return (size == 4 and (_cp0_trap(cfg,rom,offset,vram,call,padding,callers)
+                           or _table_trap(cfg,rom,offset,vram,padding,callers))
+            or size == 8 and _rsp_trap(cfg,rom,offset,vram,call,padding,callers))
+
+
+def extend_startup_trap(config: Path, rom: bytes, log=print, *, found=()) -> bool:
     """Keep a break after the boot stub's final call in handwritten startup."""
     cfg = yaml.safe_load(config.read_text(encoding='utf-8'))
     by_name = {s.get('name'):s for s in cfg['segments'] if isinstance(s, dict)}
@@ -95,6 +170,17 @@ def extend_startup_trap(config: Path, rom: bytes, log=print) -> bool:
     if call >> 26 != 3 or delay or trap & 0xfc00003f != 0xd or vram in callers:
         return False
     if not padding and vram + 8 in callers and vram + 4 not in callers:
+        skip = 8
+    elif _cp0_trap(cfg,rom,at,vram,call,padding,callers):
+        # The startup call returns to a trap and zero before a complete CP0
+        # helper. Preserve the helper at its own entry, not inside startup.
+        skip = 8
+    elif _table_trap(cfg,rom,at,vram,padding,callers,found):
+        # The next bytes are a code-pointer table and printable data, not another entry.
+        skip = 8
+    elif _rsp_trap(cfg,rom,at,vram,call,padding,callers):
+        # A lone word after the terminal trap precedes the RSP bootstrap;
+        # neither word is a callable CPU function.
         skip = 8
     elif not padding and vram + 4 not in callers:
         # A startup call can return to a trap followed immediately by RSP audio rather than another CPU entry.

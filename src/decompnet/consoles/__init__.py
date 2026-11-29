@@ -148,6 +148,7 @@ class Console:
     # the console's reversing emulator: a module with run(rom, vis, ...) -> its Run, as consoles/n64/emulator has, which
     # runs the user's own ROM headless with breakpoints (app/emulator_watch.py, the watch_in_emulator tool); None: none yet
     emulator: object = None
+    runtime_asset_script: bool = False  # ROM Explorer can observe a user-directed controller sequence
     # its static recompiler: a module with TOOL, recompile(program, rom, segments, functions, out, log, stop),
     # folder(root), load(root) and RecompError, as consoles/n64/recomp has (app/recompile.py); None: none yet
     recompiler: object = None
@@ -316,6 +317,10 @@ class Console:
         """Optional game-run evidence for audit leads; other consoles need a runtime adapter."""
         return []
 
+    def executable_audit_bodies(self, image, candidates):
+        """Execution-backed audit entries safe to offer to this console's staged missed-code search."""
+        return []
+
     def donor_text_regions(self, image: bytes) -> list:
         """Original code regions with separate module-relative addresses."""
         return []
@@ -329,7 +334,7 @@ class Console:
         return {}
 
     def missed_functions(self, config: Path, image: bytes, log=print, known=(), *, prepare_split=None,
-                         checkpoint=None, expected_config=None) -> list[tuple[int, int, int]] | None:
+                         checkpoint=None, expected_config=None, executed_bodies=()) -> list[tuple[int, int, int]] | None:
         """ROM mode: in a project that exists, the functions its split left as data that an import would now find,
         written into splat's `config` as code segments and returned as (rom_start, rom_end, vram), one function each
         (N64: consoles/n64/code.py). None when the console has no such search yet (ROADMAP.md)."""
@@ -339,6 +344,14 @@ class Console:
         """Optionally stage old entries that a new split missed; other consoles need an adapter."""
         return 0
 
+    def rebind_reimport_source(self, fn, source):
+        """Optionally adapt saved source to newly established loader bindings before rejudging."""
+        return source
+
+    def retry_reimport_source(self, net, project, fn, source):
+        """Optionally prove a second saved-source candidate after reimport."""
+        return None
+
     def import_table_ranges(self, image, segments):
         """Additional load mappings for jump-table evidence during ROM import."""
         return ()
@@ -346,6 +359,10 @@ class Console:
     def import_pointer_is_data(self, image, offset):
         """Recognise a word whose native container gives it a data role."""
         return False
+
+    def import_nonpointer_ranges(self, image, segments):
+        """Return proven payload ranges that cannot contain function pointers."""
+        return ()
 
     def split_game(self, workdir: Path, picked: Picked, *, symbols: list[str] | None = None, log=print):
         """ROM mode: split the program into functions and data (splat, rom/split.py); a console whose games another
@@ -476,7 +493,7 @@ class Console:
         """ROM mode's export: a file of spimdisasm's assembly as GNU as reads it. What it can't read as spimdisasm
         writes it (coprocessor 2's instructions), or would place elsewhere (8-byte data), becomes the raw words it is."""
         from ..arch.mips import raw_cop2, raw_doubles  # (splat's consoles are MIPS)
-        from ..arch.mips_export import backward_delay_highs
+        from ..arch.mips_export import backward_delay_highs, full_low_addends
 
         # Inferred code can include link instructions whose source is also their destination.
         # GNU as rejects them; the rebuild still needs the original bytes.
@@ -491,7 +508,8 @@ class Console:
 
         text = re.sub(r"^(\s*/\*\s*[0-9A-Fa-f]+\s+[0-9A-Fa-f]{8}\s+([0-9A-Fa-f]{8})\s*\*/[ \t]*)[^\n]+",
                       link_word, text, flags=re.M)
-        return raw_doubles(raw_cop2(backward_delay_highs(text, self.big_endian), self.big_endian), self.big_endian)
+        text = full_low_addends(backward_delay_highs(text, self.big_endian))
+        return raw_doubles(raw_cop2(text, self.big_endian), self.big_endian)
 
     def find_gp(self, image: bytes, program: bytes, segments: list) -> int:
         """$gp as the game sets it, when splat didn't say (0: the game keeps no data $gp-relative)."""

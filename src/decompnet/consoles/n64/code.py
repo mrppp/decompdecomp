@@ -46,10 +46,12 @@ def _code_like(words: tuple[int, ...]) -> bool:
 
 
 def find_segments(rom: bytes, taken: list[tuple[int, int, int]], ends: tuple[int, ...] = (), *, log=print,
-                  declared: tuple[tuple[int, int, int], ...] = ()) -> list[tuple[int, int, int]]:
+                  declared: tuple[tuple[int, int, int], ...] = (),
+                  source_ranges: tuple[tuple[int, int], ...] | list[tuple[int, int]] = ()) -> list[tuple[int, int, int]]:
     """(rom_start, rom_end, vram) of code segments outside `taken` (rom_start, rom_end, vram of the known ones).
     `ends`: where the known segments end, their data included (splat's config): code found after one can begin
-    right there. `declared`: those segments whole (rom_start, rom_end, vram), where a switch's jump table is read."""
+    right there. `declared`: those segments whole (rom_start, rom_end, vram), where a switch's jump table is read.
+    `source_ranges`: separate original or decompressed images; their padding never supplies a mapping."""
     size = len(rom) & ~3
     known_code = [(s, e) for s, e, _ in taken]
     calls: list[int] = []  # every call the known code makes outside itself: some go into the code found here
@@ -64,6 +66,10 @@ def find_segments(rom: bytes, taken: list[tuple[int, int, int]], ends: tuple[int
         pos = max(pos, e)
     if pos < size:
         gaps.append((pos, size))
+    if source_ranges:
+        # Each appended decompressed block is a separate source image. Its
+        # synthetic padding and its neighbour cannot establish a shared mapping.
+        gaps=[(max(a,lo),min(b,hi)) for a,b in gaps for lo,hi in source_ranges if a<hi and lo<b]
 
     candidates = []  # (start, end, vram, how sure): every stretch placed first, the surest kept first
     stretches = []  # every stretch of code, for the second pass
@@ -137,6 +143,12 @@ def find_segments(rom: bytes, taken: list[tuple[int, int, int]], ends: tuple[int
 
     found=refine(rom,found+referenced_gaps(rom,sorted(taken+found),declared),taken,log)
     return close_gaps(rom, loaded_code(rom,found,verified(rom,taken),taken,log), taken)
+
+
+def _within_sources(found, source_ranges):
+    """Keep inferred code inside actual source bytes, excluding appended zero padding."""
+    return [(start,end,vram+start-lo) for lo,hi,vram in found for a,b in source_ranges
+            if (start:=max(lo,a)) < (end:=min(hi,b))]
 
 
 def reconcile_between(rom, found, taken=(), log=print):
@@ -299,20 +311,27 @@ def complete_gaps(rom, taken, found, declared=(), entries=(), log=print):
     for (s0,e0,v0),(s1,_,v1) in zip(spans,spans[1:]):
         if e0<s1 and v0-s0!=v1-s1 and s1-e0<=0x10000 and any(v0+e0-s0<=a<v0+s1-s0 for a in entries):
             banks.append((e0,s1,v0+e0-s0))
-    slack=aligned_gaps(rom,spans,check=check)
+    deferred = []
+    slack=aligned_gaps(rom,spans,check=check,on_deferred=lambda lo,hi: deferred.append((lo,hi)))
+    if deferred:
+        examples = ', '.join(f'ROM {lo:#x}–{hi:#x}' for lo, hi in deferred[:3])
+        log(f'Left {len(deferred)} gap{"s" if len(deferred) != 1 else ""} with ambiguous alignment for review ({examples}): '
+            'calls also fit another offset or an existing bank.')
     banks+=slack
     table=mapped_data(spans,declared,len(rom))+[dict(rom_start=a,rom_end=b,vram=v) for a,b,v in slack]
     return loaded_code(rom,list(found),sorted(banks),taken,log,table_ranges=table,
                        what='gaps between code on one mapping',entries=entries)
 
 
-def aligned_gaps(rom,spans,reach=0x100,*,check=lambda:None):
+def aligned_gaps(rom,spans,reach=0x100,*,check=lambda:None,on_deferred=lambda *_:None):
     """(rom_start, rom_end, vram) of each gap between two code ranges on different mappings whose first bytes the
     code before it places a few bytes later than its own mapping does: an overlay's next function starts on an
     alignment boundary (16 bytes), so the bytes after its last listed function sit that much further on. Counted
     only when known code calls at least two frames of the gap at that offset (a call is the evidence, as a gap's
     mapping is otherwise unknown): a racing game's overlay tail of five functions, 5.7 KB with its constants, stayed
     raw bytes because its calls land 0x10 past where the code before it ends."""
+    from bisect import bisect_right
+
     from ...arch.mips_references import references
 
     gaps=[(e0,s1,v0+e0-s0) for (s0,e0,v0),(s1,_,v1) in zip(spans,spans[1:])
@@ -322,15 +341,28 @@ def aligned_gaps(rom,spans,reach=0x100,*,check=lambda:None):
     for a,b,v in spans:
         check()
         targets.update(t for t,_,kind in references(rom,a,b,v) if kind=='call')
+    # A call already explained by another mapped bank cannot independently
+    # select an overlapping gap's placement: it may call that known bank.
+    mapped = sorted((v, v+b-a) for a, b, v in spans)
+    starts, ends = [], []
+    for start, end in mapped:
+        starts.append(start)
+        ends.append(max(end, ends[-1] if ends else end))
+    unowned = {t for t in targets if (i := bisect_right(starts, t)-1) < 0 or t >= ends[i]}
     out=[]
     for lo,hi,vram in gaps:
         check()
-        best=None
+        best, offsets, best_hits = 0, [], set()
         for d in range(0,reach,4):
             hits={t for t in targets if vram+d<=t<vram+d+hi-lo
                   and is_frame(int.from_bytes(rom[lo+t-vram-d:lo+t-vram-d+4],'big'))}
-            if len(hits)>=2 and (best is None or len(hits)>best[0]):best=(len(hits),d)
-        if best:out.append((lo,hi,vram+best[1]))
+            if len(hits)>=2:
+                if len(hits)>best:best,offsets,best_hits=len(hits),[d],hits
+                elif len(hits)==best:offsets.append(d)
+        if len(offsets)==1 and len(best_hits & unowned)>=2:
+            out.append((lo,hi,vram+offsets[0]))
+        elif offsets:
+            on_deferred(lo,hi)
     return out
 
 
@@ -396,7 +428,9 @@ def boot_switch_range(image, segments):
 
 def relocated_switch_ranges(image, segments):
     """Track the immediate data tail of code ranges that share an overlay load mapping."""
-    ranges = boot_switch_range(image, segments)
+    from . import stack_dma
+
+    ranges = boot_switch_range(image, segments) + stack_dma.ranges(image, segments)
     ordered = sorted(segments,key=lambda segment:segment.rom_start)
     for i,(previous,segment) in enumerate(zip(ordered,ordered[1:]), 1):
         delta = segment.vram-segment.rom_start
@@ -545,7 +579,21 @@ def unpack_code(rom: bytes) -> list[tuple[int, bytes]]:
 
 # ---------------------------------------------------------------------------------------------- into splat's config
 
-def add_segments(config: Path, workdir: Path, image: str, log=print, *, skip_replacing_boot=False) -> str:
+def _with_runtime_code(workdir, original, rom, taken, found, known, sources, log):
+    """Include called code observed outside the initial split before adding banks."""
+    from .loaded_code import find as run_and_find
+
+    loaded = run_and_find(workdir / original, rom, taken, found, log=log)
+    found = sorted(found + loaded['segments'])
+    found = sorted(complete_gaps(rom, taken, found, tuple((s.rom_start, s.rom_end, s.vram) for s in known),
+                                 runtime_entries(workdir), log=log))
+    if sources:
+        found = _within_sources(found, sources)
+    return found, loaded
+
+
+def add_segments(config: Path, workdir: Path, image: str, log=print, *, skip_replacing_boot=False,
+                 skip_paged=False) -> str:
     """An N64 game's code outside the main segment (n64code.py), added to splat's config as code segments of their
     own. Compressed code (Rare's, Yaz0, RNC method 1) is unpacked first and appended to a working copy of the ROM, which splat then
     reads instead (and an export rebuilds). Code the search can't place is then found by running the game, when the
@@ -556,20 +604,30 @@ def add_segments(config: Path, workdir: Path, image: str, log=print, *, skip_rep
 
     from . import (
         boot_brs,
+        boot_chunked_bits,
         boot_gzip,
+        boot_huffman,
+        boot_paired_rle,
+        boot_rnx,
+        boot_xor,
         copied_overlays,
         dma_overlays,
         indexed_overlays,
         indexed_runtime_code,
+        indexed_tlb_code,
         level_overlay_table,
         named_dma,
         overlays,
         raw_slots,
         resident_deflate,
+        sectioned_overlays,
         shared_dma,
     )
 
     if result := overlays.add(config, workdir, image, log):
+        from .boot_mapping import extend_startup_trap
+
+        extend_startup_trap(config, (workdir / result).read_bytes(), log)
         return result
 
     original = image
@@ -581,9 +639,28 @@ def add_segments(config: Path, workdir: Path, image: str, log=print, *, skip_rep
     taken = split.code_ranges(config)
     if taken and (result := indexed_runtime_code.add(config,workdir,image,rom,taken,log)):
         return result
+    if taken and not skip_paged and indexed_tlb_code.find(rom, taken):
+        # Keep all ordinary cartridge mappings first. The paged program is an
+        # addition, not a replacement for independently discovered ROM code.
+        base = add_segments(config, workdir, image, log, skip_replacing_boot=skip_replacing_boot, skip_paged=True)
+        if base != original:
+            return base
+        taken = split.code_ranges(config)
+        if result := indexed_tlb_code.add(config, workdir, image, rom, taken, log):
+            return result
     if taken and (result := resident_deflate.add(config,workdir,image,rom,taken,log)):
         return result
-    if taken and not skip_replacing_boot and boot_brs.find(rom, taken):
+    if taken and not skip_replacing_boot and (boot_huffman.streamed(rom, boot_gzip._coalesce_boot_ranges(taken))
+                                               or boot_rnx.present(rom) or boot_paired_rle.present(rom)
+                                               or boot_chunked_bits.find(rom, boot_gzip._coalesce_boot_ranges(taken))):
+        # The same loader also DMA-loads raw code elsewhere. Keep those banks
+        # before adding the independently verified expanded program.
+        base = add_segments(config, workdir, image, log, skip_replacing_boot=True)
+        if base == original:
+            if result := boot_gzip.add(config, workdir, image, rom, split.code_ranges(config), log):
+                return result
+        return base
+    if taken and not skip_replacing_boot and (boot_brs.find(rom, taken) or boot_xor.find(rom, taken)):
         # The replacement program reuses the boot addresses. Recover the boot
         # code first, before the expanded image introduces overlapping banks.
         base = add_segments(config, workdir, image, log, skip_replacing_boot=True)
@@ -617,9 +694,11 @@ def add_segments(config: Path, workdir: Path, image: str, log=print, *, skip_rep
         rom = bytes(work)
         kib = sum(len(d) for _, d in packed) // 1024
         log(f"unpacked {len(packed)} compressed code block{'s' if len(packed) != 1 else ''} ({kib} KiB)")
+    sources=([(0,len(original_rom)&~3)]+[(at,(at+len(data))&~3) for at,(_,data) in zip(locations,packed)] if packed else [])
     known = split.segments_from_config(config)
     found = find_segments(rom, taken, tuple(s.rom_end for s in known), log=log,
-                          declared=tuple((s.rom_start, s.rom_end, s.vram) for s in known)) if taken else []
+                          declared=tuple((s.rom_start, s.rom_end, s.vram) for s in known),source_ranges=sources) if taken else []
+    if sources:found=_within_sources(found,sources)
     if not packed and taken and (banks := copied_overlays.read(original_rom, taken)):
         copied_overlays.add(config, original_rom, found, banks, log)
         return original
@@ -636,18 +715,19 @@ def add_segments(config: Path, workdir: Path, image: str, log=print, *, skip_rep
     if not packed and taken and (banks := dma_overlays.banks(original_rom)):
         dma_overlays.add(config,workdir,original_rom,found,banks,log)
         return original
+    if not packed and taken and (banks := sectioned_overlays.read(original_rom, taken)):
+        # A directory describes overlays, not the resident code loaded before them.
+        # Run the same observation as an ordinary import before this early return.
+        found, _ = _with_runtime_code(workdir, original, rom, taken, found, known, sources, log)
+        sectioned_overlays.add(config, workdir, original_rom, found, banks, log)
+        return original
     if packed and found:
         from . import rare_overlays
         if result := rare_overlays.add(config,workdir,original,original_rom,packed,found,locations,log):
             return result
     loaded = {}
     if taken:  # what the game loads that the search couldn't place: found by running it (when the emulator's here)
-        from .loaded_code import find as run_and_find
-
-        loaded = run_and_find(workdir / original, rom, taken, found, log=log)
-        found = sorted(found + loaded["segments"])
-        found = sorted(complete_gaps(rom, taken, found, tuple((s.rom_start, s.rom_end, s.vram) for s in known),
-                                     runtime_entries(workdir), log=log))
+        found, loaded = _with_runtime_code(workdir, original, rom, taken, found, known, sources, log)
     if not packed and not found and loaded.get('decoded_programs'):
         from . import runtime_zlib
         if result := runtime_zlib.add(config, workdir, original, original_rom, taken,
@@ -666,12 +746,18 @@ def add_segments(config: Path, workdir: Path, image: str, log=print, *, skip_rep
     found = recover_scheduled_mapping_entries(rom, found, taken, log)
     found = bridge_loaded_prologues(rom, found, loaded.get('segments', ()), taken, log)
     recover(config, rom, found, log)
-    extend_startup_trap(config, rom, log)
+    extend_startup_trap(config, rom, log, found=found)
     extend_startup_descriptor(config, rom, log)
     extend_startup_data(config, rom, log)
     mark_boot_version(config, rom, log)
     if not packed and taken and (slots := shared_dma.read(original_rom, taken, found)):
         if shared_dma.add(config, original_rom, taken, found, slots, log):
+            return original
+    if not packed and taken and loaded.get('segments'):
+        from . import shared_file_banks
+        slots, ranges = shared_file_banks.read(original_rom, taken, loaded['segments'],
+                                               getattr(log, 'check_cancel', lambda: None))
+        if slots and raw_slots.add(config, original_rom, found+ranges, slots, log, preserve_gaps=True):
             return original
     if not packed and taken and (slots := raw_slots.read(original_rom,taken)):
         if raw_slots.add(config,original_rom,raw_slots.recover_gaps(original_rom,slots,found,taken,log),slots,log):
@@ -698,12 +784,17 @@ def add_segments(config: Path, workdir: Path, image: str, log=print, *, skip_rep
                                              changed=runtime | banks | {start for start,_,_ in overlaps})
     # Corrected addresses can expose a called prologue whose frame lies beyond
     # the scanner's original alignment tail.
+    from .code_tails import bridge_called_frame
     from .code_tails import complete as complete_tails
     called = set()
     for start,end,entry in (*taken, *found):
         words = struct.unpack_from(f'>{(end-start)//4}I', rom, start)
         called.update(jal_targets(words, entry))
     found = complete_tails(rom, found, taken, called=called)
+    bridged = bridge_called_frame(rom, found, taken, called=called)
+    if len(bridged) < len(found):
+        log(f'Recovered {len(found)-len(bridged)} called code bodies across gaps in their mapping.')
+    found = bridged
     # A complete framed tail can overlap a different inferred ROM bank at the
     # same runtime address. Keep both only when exclusive scopes can hold them.
     expanded = complete_tails(rom, found, taken, called=called, allow_inferred_overlap=True)
@@ -716,13 +807,25 @@ def add_segments(config: Path, workdir: Path, image: str, log=print, *, skip_rep
     if safe_expanded is not None:
         found, scoped = expanded, safe_expanded
     found = inferred_overlays.drop_pointer_fragments(rom, found, taken)
+    linked=set()
+    if sources:
+        before_clipping=found
+        found=_within_sources(found,sources)
+        scoped={start for start,_,_ in found if any(lo in scoped and lo<=start<hi for lo,hi,_ in before_clipping)}
+        from . import packed_mapping
+        found,linked=packed_mapping.recover(rom,found,sources[1:],taken,getattr(log,'check_cancel',lambda:None))
+        for start,end,address in found:
+            for other,stop,base in found:
+                if start!=other and (start in linked or other in linked) and address<base+stop-other and base<address+end-start:
+                    scoped.update((start,other))
     scoped &= {start for start,_,_ in found}
     safe = inferred_overlays.safe_scopes(found, scoped, taken)
     if safe is None:
-        found, scoped = before_mapping, set()
+        found, scoped, linked = before_mapping, set(), set()
         log('Kept the original code mappings because independent banks would overlap the global address range.')
     else:
         scoped = safe
+    if linked:log(f'Corrected {len(linked)} packed code ranges using independently closed linked call targets.')
     if runtime and scoped:
         log(f'Corrected {len(runtime)} inferred code ranges using RAM-observed bytes and their internal calls.')
     # A run of relocation-section files can be mistaken for one continuous
@@ -753,7 +856,37 @@ def add_segments(config: Path, workdir: Path, image: str, log=print, *, skip_rep
                     coverage.write_text(json.dumps(list(dict.fromkeys([*notes, message]))), encoding='utf-8')
             else:
                 log('Kept the original code mappings: relocation-backed fragments conflict with resident code.')
-    if overlaps:
+    if not packed and taken:
+        from . import named_map_overlays
+        resident = [(s.rom_start, s.rom_end, s.vram) for s in known]
+        if records := named_map_overlays.read(original_rom, resident, getattr(log, 'check_cancel', lambda: None)):
+            recovered = named_map_overlays.recover(original_rom, records, log)
+            recovered.extend((lo, hi, base) for lo, hi, base in found
+                             if any(row.start <= lo < hi <= row.end and base == row.vram+lo-row.start
+                                    for row in records))
+            mapped = [row for row in records if any(row.start <= lo < row.end for lo, _, _ in recovered)]
+            remaining = named_map_overlays.exclude(found, records)
+            previous = config.read_text(encoding='utf-8')
+            added = mapped and raw_slots.add(config, original_rom, remaining + recovered, mapped, log,
+                                             preserve_gaps=True)
+            if added:
+                updated = yaml.safe_load(config.read_text(encoding='utf-8'))
+                if named_map_overlays.preserve_scopes(updated, remaining, scoped):
+                    config.write_text(yaml.safe_dump(updated, sort_keys=False), encoding='utf-8')
+                else:
+                    config.write_text(previous, encoding='utf-8')
+                    added = False
+                    log('Kept the original code mappings: the named banks conflict with existing scopes.')
+            if added:
+                missing = len(records)-len(mapped)
+                if missing:
+                    message = f'Left {missing} declared banks as raw bytes: no closed code was proven in them.'
+                    log(message)
+                    notes_path = workdir/'analysis-coverage.json'
+                    notes = json.loads(notes_path.read_text()) if notes_path.is_file() else []
+                    notes_path.write_text(json.dumps([*notes, message]), encoding='utf-8')
+                return original
+    if scoped:
         import copy
         unscoped_cfg = copy.deepcopy(cfg)
     insert_segments(config, cfg, found, len(rom))
@@ -767,13 +900,13 @@ def add_segments(config: Path, workdir: Path, image: str, log=print, *, skip_rep
             split._add_symbols(workdir / 'symbol_addrs.txt', symbols)
     if scoped:
         cfg = yaml.safe_load(config.read_text(encoding='utf-8'))
-        inferred_overlays.scope(cfg, found, scoped)
-        if overlaps and not inferred_overlays.scope_resident_bss(cfg):
+        scoped = inferred_overlays.resident_children(cfg, found, scoped, taken)
+        if not inferred_overlays.apply_scopes(cfg, found, scoped):
             log('Kept the original code mappings: the observed overlays conflict with resident code scopes.')
             insert_segments(config, unscoped_cfg, before_mapping, len(rom))
         else:
             config.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding='utf-8')
-        log('Recovered overlapping code-bank addresses from their independent internal calls.')
+            log('Recovered overlapping code-bank addresses from their independent internal calls.')
     kib = sum(en - st for st, en, _ in found) // 1024
     log(f"found {len(found)} more code segment{'s' if len(found) != 1 else ''} the game loads later ({kib} KiB)")
     if not packed and loaded.get('decoded_programs'):
@@ -852,7 +985,7 @@ def bridge_loaded_prologues(image, found, loaded, taken=(), log=print):
     return result
 
 
-def insert_segments(config: Path, cfg: dict, found, size: int, *, scopes=None) -> None:
+def insert_segments(config: Path, cfg: dict, found, size: int, *, scopes=None, runtime_data=()) -> None:
     """Write `found` (rom_start, rom_end, vram) into splat's config `cfg` as code segments of their own, each
     followed by raw bytes up to the next segment, and save it to `config`. Used by the import, and by
     missed_functions on a project that already exists."""
@@ -861,17 +994,23 @@ def insert_segments(config: Path, cfg: dict, found, size: int, *, scopes=None) -
     # Several import paths also discover code in a raw child of a code parent. Keep it in that
     # parent: a top-level insertion would cut off the parent's later children and lose their mappings.
     parents = split.segments_from_config_data(cfg)
-    children, outside = [], []
+    children, outside, recovered_tails = [], [], []
     for body in found:
         lo, hi, _ = body
         overlaps = [s for s in parents if s.rom_start < hi and lo < s.rom_end]
         if overlaps:
             parent = overlaps[0]
+            if len(overlaps) == 1 and body in runtime_data and _movable_data_tail(cfg, body):
+                outside.append(body)
+                continue
             if len(overlaps) == 1 and parent.rom_start <= lo < hi <= parent.rom_end and _cut_ok(cfg, body):
                 children.append(body)
                 continue
             if len(overlaps) == 1 and _replaceable_parent_tail(cfg, body):
-                outside.append(body)
+                raw = next(s for s in cfg['segments'] if isinstance(s, dict) and s.get('start') == parent.rom_start)
+                source = max((s for s in raw['subsegments'] if isinstance(s, list) and len(s) >= 2 and s[0] <= lo),
+                             key=lambda s: s[0])
+                recovered_tails.append((body, raw, source[1]))
                 continue
             raw = next((s for s in cfg.get('segments', []) if isinstance(s, dict)
                         and s.get('start') == parent.rom_start and s.get('type') == 'code'), {})
@@ -883,8 +1022,22 @@ def insert_segments(config: Path, cfg: dict, found, size: int, *, scopes=None) -
                 raise RomError('Recovered code crosses an existing bank or has a different mapping. Review it before importing.')
         else:
             outside.append(body)
-    if children:
-        _cut_inside(cfg, sorted(children))
+    # Keep discoveries in their existing parent: separate top-level banks at
+    # guessed boundaries can cut one real function across export parents.
+    for (lo, _, _), parent, _ in recovered_tails:
+        child = next((s for s in parent['subsegments'] if isinstance(s, list) and s and s[0] == lo), None)
+        if child is None:
+            parent['subsegments'].append([lo, 'bin'])
+        else:
+            child[1] = 'bin'
+    if children or recovered_tails:
+        _cut_inside(cfg, sorted(children + [body for body, _, _ in recovered_tails]))
+    starts = {body[0] for body, _, _ in recovered_tails}
+    for (_, hi, _), parent, kind in recovered_tails:
+        if hi not in starts:
+            child = next((s for s in parent['subsegments'] if isinstance(s, list) and s and s[0] == hi), None)
+            if child is not None and child[1] == 'bin':
+                child[1] = kind
     found = outside
 
     def start_of(seg):
@@ -893,7 +1046,7 @@ def insert_segments(config: Path, cfg: dict, found, size: int, *, scopes=None) -
     # splat measures a parent's VRAM end as ROM length + bss_size. New code segments can split its data
     # tail: remember that end so the explicit BSS still describes the same addresses after the split.
     bss_ends = {}
-    for seg in split.segments_from_config(config):
+    for seg in parents:
         raw = next(s for s in cfg["segments"] if isinstance(s, dict) and s.get("start") == seg.rom_start)
         if raw.get("bss_size") and any(isinstance(sub, dict) and sub.get("type") == "bss" and "vram" in sub
                                        for sub in raw.get("subsegments", [])):
@@ -933,8 +1086,69 @@ def insert_segments(config: Path, cfg: dict, found, size: int, *, scopes=None) -
     config.write_text(yaml.safe_dump(cfg, sort_keys=False, default_flow_style=None), encoding="utf-8")
 
 
+def _observed_overlap_scopes(banks, overlaps, known, config):
+    """Group corroborated runtime banks with overlapping existing code for staged verification."""
+    banks = sorted(set(banks))
+    seeds = set(overlaps) & set(banks)
+    raw = {s.get('start'): s for s in config.get('segments', []) if isinstance(s, dict)}
+    assignments, existing = {}, {}
+
+    def intersects(a, b):
+        return a[2] < b[2] + b[1] - b[0] and b[2] < a[2] + a[1] - a[0]
+
+    while seeds:
+        group = {min(seeds)}
+        selected = set()
+        while True:
+            # Two observed fragments can be disjoint from each other yet both
+            # overlap the same existing bank; that bank connects their scopes.
+            parents = [(known[i].rom_start, known[i].rom_end, known[i].vram) for i in selected]
+            expanded = {bank for bank in banks if any(intersects(bank, other) for other in (*group, *parents))}
+            members = {i for i, seg in enumerate(known)
+                       if any(intersects((seg.rom_start, seg.rom_end, seg.vram), bank) for bank in expanded)}
+            if expanded == group and members == selected:
+                break
+            group, selected = expanded, members
+        seeds -= group
+        scopes = {known[i].exclusive_ram_id for i in selected if known[i].exclusive_ram_id}
+        if len(scopes) > 1:
+            continue
+        scope = next(iter(scopes), f'runtime_overlap_{min(bank[0] for bank in group):08X}')
+        if any(s.exclusive_ram_id == scope and i not in selected for i, s in enumerate(known)):
+            continue
+        # Moving a BSS-bearing global segment can change data layout even if
+        # every function still splits; leave that case for explicit review.
+        if any(not raw.get(known[i].rom_start, {}).get('name')
+               or raw.get(known[i].rom_start, {}).get('bss_size')
+               or not known[i].exclusive_ram_id and any(
+                   key in raw.get(known[i].rom_start, {})
+                   for key in ('symbol_name_format', 'symbol_name_format_no_rom'))
+               or any(isinstance(sub, dict) and sub.get('type') == 'bss'
+                      or isinstance(sub, list) and len(sub) > 1 and sub[1] == 'bss'
+                      for sub in raw.get(known[i].rom_start, {}).get('subsegments', ()))
+               for i in selected):
+            continue
+        for bank in group:
+            assignments[bank] = scope
+        for i in selected:
+            if not known[i].exclusive_ram_id:
+                existing[known[i].rom_start] = scope
+    return assignments, existing
+
+
+def _apply_overlap_scopes(config, existing, active):
+    for segment in config.get('segments', []):
+        if not isinstance(segment, dict) or (scope := existing.get(segment.get('start'))) not in active:
+            continue
+        name = segment.get('name')
+        if not name or segment.get('exclusive_ram_id'):
+            raise RomError('The existing overlay scope changed during the search. Retry the search.')
+        segment.update(exclusive_ram_id=scope, symbol_name_format=f'$VRAM_{name}',
+                       symbol_name_format_no_rom=f'$VRAM_{name}')
+
+
 def missed_functions(config: Path, rom: bytes, log=print, known_functions=(), *, prepare_split=None,
-                     checkpoint=None, expected_config=None) -> list[tuple[int, int, int]]:
+                     checkpoint=None, expected_config=None, executed_bodies=()) -> list[tuple[int, int, int]]:
     """In a project that exists, the functions its split left as data that an import would now find (complete_gaps,
     with the addresses the game was seen running in the project's folder): written into splat's `config` as code
     segments, as an import writes them, and returned as (rom_start, rom_end, vram), one function each. Lets a
@@ -952,13 +1166,15 @@ def missed_functions(config: Path, rom: bytes, log=print, known_functions=(), *,
     found = complete_gaps(rom, taken, [], declared, runtime_entries(config.parent), log=log)
     cfg = yaml.safe_load(initial_text)
     inside = _bodies_inside_code(cfg, rom, taken, known_functions, log) if known_functions else []
-    # Existing projects can predate the runtime import scan. A mapped trap table contains independently
-    # bounded entries even when most are never called during the sample run. Other runtime code ranges
-    # need function-boundary analysis before they can be added here.
-    from . import emulator, loaded_code, runtime_scoped
+    # Existing projects can predate the runtime import scan. Observed ranges still need
+    # function-boundary analysis and staged verification before they can be added.
+    from . import emulator, loaded_code, runtime_data, runtime_scoped
 
     image = config.parent / (cfg.get('options', {}).get('target_path') or 'rom.z64')
     samples = []
+    runtime_banks = []
+    overlap_banks = []
+    moved_data = set()
     if emulator.installed() and image.is_file() and image.read_bytes() == rom:
         log('Running the game to check for directly called code missing from its mappings.')
         cancel = getattr(log, 'cancel_event', None)
@@ -967,6 +1183,8 @@ def missed_functions(config: Path, rom: bytes, log=print, known_functions=(), *,
         def inspect(dumps):
             reviews.extend(loaded_code.moved_banks(rom, declared, found + inside, known_functions, dumps,
                                                    getattr(log, 'check_cancel', lambda: None)))
+            moved_data.update(runtime_data.discover(rom, cfg, known_functions, dumps,
+                                                    getattr(log, 'check_cancel', lambda: None)))
             if any(s.exclusive_ram_id for s in known):
                 samples.append(dumps)
 
@@ -992,27 +1210,74 @@ def missed_functions(config: Path, rom: bytes, log=print, known_functions=(), *,
         for start, end, vram in observed['segments']:
             if loaded_code.trap_symbols(rom, [(start, end, vram)]):
                 found.extend((at, at + 8, vram + at - start) for at in range(start, end, 8))
-    new = sorted({r for r in found if not any(a < r[1] and r[0] < b for a, b, _ in taken)})
+        overlap_banks = [bank for bank in observed.get('overlap_segments', ())
+                         if not any(a < bank[1] and bank[0] < b for a, b, _ in taken)]
+        runtime_banks = [bank for bank in observed['segments'] + overlap_banks
+                         if not loaded_code.trap_symbols(rom, [bank])]
+        if runtime_banks and known_functions:
+            from .loader_code import complete
+
+            established = sorted(set(known_functions) | set(found) | set(inside))
+            tables = [dict(rom_start=a, rom_end=b, vram=v) for a, b, v in runtime_banks]
+            recovered = complete(rom, established, runtime_banks, (), log, table_ranges=tables,
+                                 what='runtime-observed loaded code')
+            extra = set(recovered) - set(established)
+            if reviews:
+                extra = {body for body in extra if safe(body)}
+            found.extend(sorted(extra))
+    executed = {body for body in executed_bodies if not any(a < body[1] and body[0] < b for a, b, _ in taken)}
+    executed_inside = {body for body in executed_bodies if body not in executed and _cut_ok(cfg, body)
+                       and not any(a < body[1] and body[0] < b for a, b, _ in known_functions)}
+    inside = sorted(set(inside) | executed_inside)
+    if executed:
+        log(f'Checking {len(executed)} closed bodies captured executing at call targets.')
+        runtime_banks.extend(sorted(executed))
+        overlap_banks.extend(sorted(executed))
+    new = sorted({r for r in found if not any(a < r[1] and r[0] < b for a, b, _ in taken)} | executed)
     # A raw child of a code parent is absent from code_ranges, but it is still inside that parent.
     # Inserting another top-level segment there truncates the parent's later children and breaks its split.
     children = [body for body in new if _owner(cfg, body[0], body[1]) is not None
                 and not _replaceable_parent_tail(cfg, body)]
-    cuttable = [body for body in children if _cut_ok(cfg, body)]
+    # Splat can mislabel a run of called code as rodata. Require a direct call
+    # from an existing function on the same mapping before cutting that data.
+    from ...arch.mips_references import references
+
+    data_candidates = [body for body in children if _cut_ok(cfg, body, allow_data=True)
+                       and not _cut_ok(cfg, body)]
+    called_data = set()
+    for lo, hi, vram in known_functions if data_candidates else ():
+        getattr(log, 'check_cancel', lambda: None)()
+        called_data.update(body for target, _, kind in references(rom, lo, hi, vram) if kind == 'call'
+                           for body in data_candidates if target == body[2] and vram - lo == body[2] - body[0])
+    cuttable = [body for body in children if _cut_ok(cfg, body) or body in called_data]
     rejected = len(children) - len(cuttable)
     if rejected:
         log(f'Deferred {rejected} candidate bodies whose parent mapping or raw boundary needs review.')
     inside = sorted(set(inside + cuttable))
-    new = [body for body in new if body not in children]
+    new = sorted({body for body in new if body not in children} | moved_data)
+    bank_scopes, existing_scopes = _observed_overlap_scopes(runtime_banks, overlap_banks, known, cfg)
+
+    def overlap_scope(body):
+        lo, hi, address = body
+        scopes = {scope for (a, b, v), scope in bank_scopes.items()
+                  if a <= lo < hi <= b and address - lo == v - a}
+        # A verified body and the larger observed bank containing it can both
+        # describe the same mapping. Only differing scopes are ambiguous.
+        return next(iter(scopes)) if len(scopes) == 1 else ''
+
     ambiguous = [body for body in new if any(
                      s.exclusive_ram_id and s.vram - s.rom_start == body[2] - body[0] or
                      s.vram - s.rom_start != body[2] - body[0] and
                      s.vram < body[2] + body[1] - body[0] and body[2] < s.vram + s.rom_end - s.rom_start
-                     for s in known) and not runtime_scoped.inherited_scope(body, known)]
+                     for s in known) and not runtime_scoped.inherited_scope(body, known) and not overlap_scope(body)]
     if ambiguous:
         log(f'Deferred {len(ambiguous)} candidate bodies whose overlay scope is ambiguous.')
         new = [body for body in new if body not in ambiguous]
     inherited = [dict(rom_start=lo, rom_end=hi, vram=vram, scope=scope)
-                 for lo, hi, vram in new if (scope := runtime_scoped.inherited_scope((lo, hi, vram), known))]
+                 for lo, hi, vram in new if (scope := (
+                     runtime_scoped.inherited_scope((lo, hi, vram), known) or
+                     overlap_scope((lo, hi, vram)) or
+                     runtime_scoped.separate_runtime_scope((lo, hi, vram), known, runtime_banks, cfg)))]
     scoped = runtime_scoped.closure(rom, known, known_functions, samples, reserved=new + inside,
                                     check=getattr(log, 'check_cancel', lambda: None)) if samples else []
     bodies = [(e['rom_start'], e['rom_end'], e['vram']) for e in scoped]
@@ -1047,11 +1312,13 @@ def missed_functions(config: Path, rom: bytes, log=print, known_functions=(), *,
                 chosen = {(e['rom_start'], e['rom_end'], e['vram']) for e in selected}
                 staged.write_text(original, encoding='utf-8')
                 proposed = yaml.safe_load(original)
+                _apply_overlap_scopes(proposed, existing_scopes,
+                                      {scopes.get(body[0], '') for body in chosen})
                 if inserts := sorted(new_bodies & chosen):
-                    insert_segments(staged, proposed, inserts, len(rom), scopes=scopes)
+                    insert_segments(staged, proposed, inserts, len(rom), scopes=scopes, runtime_data=moved_data)
                     proposed = yaml.safe_load(staged.read_text(encoding='utf-8'))
                 if cuts := sorted(inside_bodies & chosen):
-                    _cut_inside(proposed, cuts)
+                    _cut_inside(proposed, cuts, allow_data=called_data)
                 anchors, attempted, conflicts, errors = [], set(), [], []
 
                 def check_split():
@@ -1169,11 +1436,12 @@ def missed_functions(config: Path, rom: bytes, log=print, known_functions=(), *,
         staged = Path(tmp) / 'game.yaml'
         staged.write_text(initial_text, encoding='utf-8')
         cfg = yaml.safe_load(initial_text)
+        _apply_overlap_scopes(cfg, existing_scopes, {scopes.get(body[0], '') for body in new})
         if new:
-            insert_segments(staged, cfg, new, len(rom), scopes=scopes)
+            insert_segments(staged, cfg, new, len(rom), scopes=scopes, runtime_data=moved_data)
             cfg = yaml.safe_load(staged.read_text(encoding='utf-8'))
         if inside:
-            _cut_inside(cfg, inside)
+            _cut_inside(cfg, inside, allow_data=called_data)
         for anchor in anchors:
             _cut_inside(cfg, [anchor])
         result = sorted(set(new) | {b for b in inside if _cut_ok(cfg, b)})
@@ -1185,6 +1453,53 @@ def missed_functions(config: Path, rom: bytes, log=print, known_functions=(), *,
     return result
 
 
+def finish_import(result, workdir, rom_name, console, *, symbols=None, log=print):
+    """Run the verified existing-project search on the new split until it stops finding code."""
+    while True:
+        getattr(log, 'check_cancel', lambda: None)()
+        known = [(fn.rom, fn.rom + fn.size, fn.vram) for fn in result.functions
+                 if fn.rom is not None and fn.vram is not None and fn.size > 0]
+        before = result.config_path.read_text(encoding='utf-8')
+        try:
+            bodies = missed_functions(result.config_path, (workdir / result.image).read_bytes(), log, known)
+        except (RomError, OSError, ValueError) as error:
+            getattr(log, 'check_cancel', lambda: None)()
+            if result.config_path.read_text(encoding='utf-8') != before:
+                split.write_config_atomic(result.config_path, before)
+            log(f'Kept the previous import split; additional code remains for review: {error}')
+            return result
+        if not bodies:
+            return result
+        log(f'Import found {len(bodies)} more verified code bodies; checking the updated split.')
+        try:
+            updated = split.resplit_prepared(workdir, rom_name, console, result, symbols=symbols, log=log)
+        except (RomError, OSError, ValueError) as error:
+            getattr(log, 'check_cancel', lambda: None)()
+            split.write_config_atomic(result.config_path, before)
+            restored = split.resplit_prepared(workdir, rom_name, console, result, symbols=symbols, log=log)
+            if not set(known).issubset({(fn.rom, fn.rom + fn.size, fn.vram) for fn in restored.functions
+                                        if fn.rom is not None}):
+                raise RomError('The previous import split could not be reproduced. Retry the import.') from error
+            log(f'Kept the previous import split; the updated split needs review: {error}')
+            return restored
+        retained = {(fn.rom, fn.rom + fn.size, fn.vram) for fn in updated.functions if fn.rom is not None}
+        lost = set(known) - retained
+        missed = set(bodies) - retained
+        if lost or not set(bodies) & retained:
+            split.write_config_atomic(result.config_path, before)
+            restored = split.resplit_prepared(workdir, rom_name, console, result, symbols=symbols, log=log)
+            if not set(known).issubset({(fn.rom, fn.rom + fn.size, fn.vram) for fn in restored.functions
+                                        if fn.rom is not None}):
+                raise RomError('The previous import split could not be reproduced. Retry the import.')
+            log(f'Kept the previous import split: the final boundary repair changed {len(lost)} existing '
+                f'and {len(missed)} staged function(s).')
+            return restored
+        if missed:
+            log(f'Left {len(missed)} staged bod{"y" if len(missed) == 1 else "ies"} for boundary review '
+                'after the final split combined or changed them.')
+        result = updated
+
+
 def _bodies_inside_code(cfg, rom, taken, known, log):
     """Closed bodies in a code segment's raw bytes: the gaps between the project's own functions, scanned as
     loader banks are (loader_code). The split left them as `.word` data, and an import now recovers them (mixed_code)
@@ -1194,8 +1509,88 @@ def _bodies_inside_code(cfg, rom, taken, known, log):
     spans = sorted((lo, hi, vram) for lo, hi, vram in known)
     banks = [(a, b, v) for a, b, v in taken]
     table = [dict(rom_start=a, rom_end=b, vram=v) for a, b, v in banks]
-    found = complete(rom, spans, banks, (), log, table_ranges=table, what="the gaps inside code segments")
+    sdk = _sdk_between_functions(rom, spans, banks, getattr(log, 'check_cancel', lambda: None))
+    found = complete(rom, sorted(spans + sdk), banks, (), log, table_ranges=table, what="the gaps inside code segments")
+    found += sdk
+    found += _called_scoped_bin_bodies(cfg, rom, spans, log)
     return sorted(set(found) - set(spans))
+
+
+def _sdk_between_functions(rom, spans, banks, check=lambda: None):
+    """Recover a complete, byte-identical SDK body immediately before another function on the same mapping.
+
+    Some SDK functions schedule their first instruction before the stack frame, so frame-based searches start
+    four bytes late. Both neighbours establish the mapping, and the full linked-body digest establishes identity.
+    Short fingerprints and overlapping interpretations stay raw: they are weaker evidence of a real boundary.
+    """
+    from . import sdk_assembly
+
+    recovered = []
+    sizes = [size for size in sdk_assembly.SIZES if size >= 32]
+    for (lo, end, vram), (next_lo, _, next_vram) in zip(spans, spans[1:]):
+        check()
+        if (end >= next_lo or vram - lo != next_vram - next_lo
+                or not any(a <= end < next_lo <= b and v - a == vram - lo for a, b, v in banks)):
+            continue
+        matches = []
+        for size in sizes:
+            start = next_lo - size
+            if start < end or start % 4 or next_lo > len(rom):
+                continue
+            if sdk_assembly.identify(rom[start:next_lo]):
+                matches.append((start, next_lo, vram + start - lo))
+        if len(matches) == 1:
+            recovered.extend(matches)
+    return recovered
+
+
+def _called_scoped_bin_bodies(cfg, rom, known, log):
+    """Follow calls within each declared overlay into that bank's raw gaps."""
+    from ...arch.mips_references import references
+    from .loader_code import complete
+
+    check = getattr(log, 'check_cancel', lambda: None)
+    progress = getattr(log, 'progress', lambda _: None)
+    parents = split.segments_from_config_data(cfg)
+    raw = {s.get('start'): s for s in cfg.get('segments', []) if isinstance(s, dict)}
+    recovered = []
+
+    def quiet(_message):
+        pass
+
+    quiet.check_cancel = check
+    for index, bank in enumerate(parents):
+        check()
+        progress({'phase': 'Checking called code in overlay gaps', 'done': index, 'total': len(parents)})
+        parent = raw.get(bank.rom_start, {})
+        subs = sorted((s for s in parent.get('subsegments', []) if isinstance(s, list) and len(s) >= 2),
+                      key=lambda s: s[0])
+        if not bank.exclusive_ram_id or not any(s[1] == 'bin' for s in subs):
+            continue
+        scope = [(lo, hi, vram) for lo, hi, vram in known
+                 if bank.rom_start <= lo < hi <= bank.rom_end and vram - lo == bank.vram - bank.rom_start]
+        if not scope:
+            continue
+        gaps = [(s[0], subs[i + 1][0] if i + 1 < len(subs) else bank.rom_end)
+                for i, s in enumerate(subs) if s[1] == 'bin']
+        calls = {target for lo, hi, vram in scope for target, _, kind in references(rom, lo, hi, vram)
+                 if kind == 'call' and any(a <= bank.rom_start + target - bank.vram < b for a, b in gaps)}
+        if not calls:
+            continue
+        bounds = (bank.rom_start, bank.rom_end, bank.vram)
+        table = [dict(rom_start=bank.rom_start, rom_end=bank.rom_end, vram=bank.vram)]
+        found = complete(rom, scope, [bounds], (), quiet, table_ranges=table,
+                         what='declared overlay banks')
+        for body in set(found) - set(scope):
+            lo, hi, vram = body
+            source = max((s for s in subs if s[0] <= lo), key=lambda s: s[0], default=None)
+            if (source and source[1] == 'bin' and vram in calls and _cut_ok(cfg, body)
+                    and not any(a < hi and lo < b for a, b, _ in known)):
+                recovered.append(body)
+    progress({'phase': 'Checking called code in overlay gaps', 'done': len(parents), 'total': len(parents)})
+    if recovered:
+        log(f'Found {len(recovered)} called bodies in declared overlay gaps for staged verification.')
+    return recovered
 
 
 def _owner(cfg, lo, hi):
@@ -1209,7 +1604,7 @@ def _owner(cfg, lo, hi):
     return None
 
 
-def _cut_ok(cfg, body):
+def _cut_ok(cfg, body, *, allow_data=False):
     lo, hi, vram = body
     seg = _owner(cfg, lo, hi)
     if (seg is None or seg.get('type') != 'code' or not isinstance(seg.get('vram'), int)
@@ -1217,7 +1612,10 @@ def _cut_ok(cfg, body):
         return False
     subs = [s for s in seg.get('subsegments', []) if isinstance(s, list) and len(s) >= 2]
     containing = max((s for s in subs if s[0] <= lo), key=lambda s: s[0], default=None)
-    return (containing is not None and containing[1] in ('c', 'bin') and
+    # A called body can live after the boot jump in one handwritten assembly
+    # unit. The staged split still has to reproduce it and every existing body.
+    kinds = ('c', 'bin', 'hasm', 'rodata', '.rodata', 'data', '.data') if allow_data else ('c', 'bin', 'hasm')
+    return (containing is not None and containing[1] in kinds and
             not any(lo < s[0] < hi and s[1] != containing[1] for s in subs))
 
 
@@ -1231,10 +1629,22 @@ def _replaceable_parent_tail(cfg, body):
     subs = [s for s in seg.get('subsegments', []) if isinstance(s, list) and len(s) >= 2]
     source = max((s for s in subs if s[0] <= lo), key=lambda s: s[0], default=None)
     return (source is not None and source[1] in ('data', '.data', 'rodata', '.rodata')
-            and not any(s[0] >= lo for s in subs))
+            and not any(s[0] > lo or s[0] == lo and s is not source for s in subs))
 
 
-def _cut_inside(cfg, bodies):
+def _movable_data_tail(cfg, body):
+    """A separately verified runtime bank can replace only the final data child of a code parent."""
+    lo, hi, _ = body
+    seg = _owner(cfg, lo, hi)
+    if seg is None or seg.get('type') != 'code':
+        return False
+    subs = [s for s in seg.get('subsegments', []) if isinstance(s, list) and len(s) >= 2]
+    source = max((s for s in subs if s[0] <= lo), key=lambda s: s[0], default=None)
+    return (source is not None and source[1] in ('data', '.data', 'rodata', '.rodata')
+            and not any(s[0] > lo or s[0] == lo and s is not source for s in subs))
+
+
+def _cut_inside(cfg, bodies, *, allow_data=()):
     """Give each body its own C subsegment (cuts at its start and end) in the code segment that holds it."""
     changed = False
     # Pick the original parent, not a subsegment created for an earlier body. Repeatedly appending to the
@@ -1247,7 +1657,7 @@ def _cut_inside(cfg, bodies):
     ends = {id(seg): (after[0] if isinstance(after, list) else after['start'])
             for seg, after in zip(ordered, ordered[1:]) if isinstance(seg, dict)}
     for lo, hi, vram in bodies:
-        if not _cut_ok(cfg, (lo, hi, vram)):
+        if not _cut_ok(cfg, (lo, hi, vram), allow_data=(lo, hi, vram) in allow_data):
             continue
         seg = _owner(cfg, lo, hi)
         if seg is None:
