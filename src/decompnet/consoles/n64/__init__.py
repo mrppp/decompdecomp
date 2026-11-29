@@ -8,19 +8,25 @@
 - uso.py / uso_match.py: bounded USO text and relocations, matching and cartridge reconstruction.
 - loader_code.py: full-bank closed-body recovery with CPU call, callback and adjacency evidence.
 - runtime_scoped.py: called code corroborated in RAM despite an overlapping overlay address.
+- runtime_data.py: independently called code observed at a new mapping inside an unowned data tail.
 - reimport_preserve.py: stage existing byte-verified entries omitted by a replacement split.
 - loader_mapping.py: bank mappings corroborated by constant arguments to independent loader helpers.
+- stack_dma.py: stack-argument PI transfers that prove data mapped alongside independently placed code.
 - indexed_overlays.py: shared RAM slots and DMA bounds recovered from loader arrays and cache calls.
 - indexed_runtime_code.py: executable archive members mapped at their declared runtime addresses.
-- runtime_zlib.py, runtime_refpack.py: compressed programs corroborated by runtime call targets and loaded bytes.
+- indexed_tlb_code.py: loader-indexed compressed pages and data mapped by a TLB program.
+- runtime_zlib.py, runtime_refpack.py, runtime_table_ring.py: compressed programs corroborated by loaded bytes and calls.
 - runtime_overlays.py: overlapping code banks corroborated by runtime caller and target bytes.
-- runtime_mio_chunks.py: source-backed chunked MIO0 programs corroborated against RAM.
+- runtime_mio.py, runtime_mio_chunks.py: source-backed MIO0 programs corroborated against RAM.
+- runtime_ring.py: a source-backed ring-buffer program identified by its loader and runtime bytes.
 - runtime_textures.py: bounded emulator snapshots for texture loads whose pixels match the cartridge.
 - level_overlay_table.py: shared-slot level banks and adjacent helpers verified from loader instructions.
+- named_map_overlays.py: named shared-slot banks bounded by resident directory records.
 - inferred_overlays.py: overlapping code-bank mappings supported by independently called local entries.
 - reloc_fragments.py: text and linked addresses from consecutive relocation-section fragments.
 - inline_data.py: verified constants and alignment bytes embedded among code.
-- boot_gzip.py, boot_compact_mio.py, boot_raw_deflate.py, boot_brs.py, boot_refpack.py, boot_rnc2.py: compressed programs placed by the boot loader.
+- boot_flag_lz.py: an audited flag-byte boot decoder and its bounded program stream.
+- boot_gzip.py, boot_compact_mio.py, boot_raw_deflate.py, boot_brs.py, boot_refpack.py, boot_rnc2.py, boot_rnx.py, boot_erz.py, boot_byte_lz.py, boot_variable_lz.py, boot_huffman.py, boot_chunked_bits.py, boot_paired_rle.py, boot_xor.py: encoded programs placed by the boot loader; packed_mapping.py recovers linked addresses in other compressed code blocks. runtime_byte_cipher.py recovers an audited in-place runtime decoder.
 - boot_mapping.py: returning TLB boot stubs separated from code with a strongly supported later load mapping.
 - sdk_assembly.py: exact self-contained libultra body fingerprints, classified before C claims.
 - profile_probes.py: the per-function compiler profiles its open functions are judged under automatically (SN 2.7.2 builds, KMC for libultra).
@@ -100,6 +106,7 @@ class Nintendo64(Console):
     own_features = frozenset({EXPORT})
     port_kit = PORT_KIT
     emulator = emulator
+    runtime_asset_script = True
     recompiler = recomp
     as_flags = ("-EB", "-march=vr4300", "-mabi=32")
     reference_tools = ("binutils-mips", "mips-ps2-decompals-as", "mips-ps2-decompals-ld")
@@ -115,10 +122,15 @@ class Nintendo64(Console):
         evidence = context or {}
         assets = n64.regions(image, context={'read_code': read, **evidence}, **kwargs)
         if evidence.get('runtime_rom'):
-            assets += runtime_textures.observe(image, evidence['runtime_rom'], evidence.get('runtime_sha1'),
-                                               log=evidence.get('log', lambda _: None),
-                                               status=evidence.get('runtime_observation'),
-                                               progress=kwargs.get('progress', lambda _: None))
+            observed = runtime_textures.observe(image, evidence['runtime_rom'], evidence.get('runtime_sha1'),
+                                                log=evidence.get('log', lambda _: None),
+                                                status=evidence.get('runtime_observation'),
+                                                context={'read_code': read, **evidence},
+                                                progress=kwargs.get('progress', lambda _: None))
+            banks = {a['bank_offset'] for a in observed if a.get('audio_kind') == 'sample bank'}
+            assets = [a for a in assets if not (a.get('audio_kind') in ('unresolved bank', 'sample bank')
+                                                and a['offset'] in banks)]
+            assets += observed
         return assets
 
     def asset_preview(self, data, asset, selection):
@@ -288,6 +300,16 @@ class Nintendo64(Console):
         info = getattr(fn, 'uso', None)
         return {'uso': info} if info is not None else {}
 
+    def rebind_reimport_source(self, fn, source):
+        from .uso_match import rebind_native_calls
+
+        return rebind_native_calls(fn, source)
+
+    def retry_reimport_source(self, net, project, fn, source):
+        from .reimport_bindings import retry
+
+        return retry(net, project, fn, source)
+
     def separate_overlay_reference(self, binding, number):
         from .uso_match import separate_reference
 
@@ -335,14 +357,29 @@ class Nintendo64(Console):
         from .uso_match import Target, symbolic_target
 
         target = self.target_from_row(fn, cfg)
-        return symbolic_target(target) if isinstance(target, Target) else canonical_target(target, symbols)
+        obj = symbolic_target(target) if isinstance(target, Target) else canonical_target(target, symbols)
+        obj.native_judge = True
+        return obj
 
     def link_function(self, obj, name, target, symbols, read):
+        from ...rom import match
+        from ...rom.desktop_judge import direct_link
         from . import uso_match
 
         if isinstance(target, uso_match.Target):
-            return uso_match.link(obj, name, target.code, target.uso)
-        return super().link_function(obj, name, target, symbols, read)
+            return uso_match.verify(obj, name, target.code, target.uso)
+        if type(target) is not match.RomTarget or match.rom_linker.get() is not None:
+            return super().link_function(obj, name, target, symbols, read)
+        # Exported source may use a different spelling from its assembly listing.
+        if target.name != name:
+            from dataclasses import replace
+
+            target = replace(target, name=name)
+        token = match.rom_linker.set(direct_link)
+        try:
+            return super().link_function(obj, name, target, symbols, read)
+        finally:
+            match.rom_linker.reset(token)
 
     def export_overlay(self, target):
         from .uso_match import Target
@@ -390,10 +427,11 @@ class Nintendo64(Console):
         return super().function_asm(replace(fn, lines=lines))
 
     def split_game(self, workdir: Path, picked: Picked, *, symbols: list[str] | None = None, log=print):
-        from .code import recover_terminal_display_lists
+        from .code import finish_import, recover_terminal_display_lists
         from .uso import add_to_split
 
         result = super().split_game(workdir, picked, symbols=symbols, log=log)
+        result = finish_import(result, workdir, picked.filename, self, symbols=symbols, log=log)
         sdk_linked.split_scheduler(result, picked.info.get('sha1', ''))
         recover_terminal_display_lists(result, (workdir / result.image).read_bytes(), log)
         add_to_split(result, workdir, picked.data, log)
@@ -431,13 +469,25 @@ class Nintendo64(Console):
         from .inline_data import apply
 
         expanded = add_segments(config, workdir, image, log)
+        if expanded == image:
+            from .runtime_byte_cipher import add as decode_runtime_code
+
+            expanded = decode_runtime_code(config, workdir, expanded, log)
         apply(config, (workdir / expanded).read_bytes(), log)
+        from .runtime_data import recover_import
+
+        recover_import(config, workdir / expanded, workdir / picked.filename, log)
         return expanded
 
     def runtime_audit_candidates(self, root, cfg, image, segments, functions, log, candidates=(), checkpoint=None):
         from .runtime_scoped import observe
 
         return observe(root, cfg, image, segments, functions, log, candidates=candidates, checkpoint=checkpoint)
+
+    def executable_audit_bodies(self, image, candidates):
+        from .runtime_scoped import executed_bodies
+
+        return executed_bodies(image, candidates)
 
     donor_layout = True
 
@@ -497,11 +547,11 @@ class Nintendo64(Console):
         return {'uso': info}
 
     def missed_functions(self, config: Path, image: bytes, log=print, known=(), *, prepare_split=None,
-                         checkpoint=None, expected_config=None) -> list[tuple[int, int, int]] | None:
+                         checkpoint=None, expected_config=None, executed_bodies=()) -> list[tuple[int, int, int]] | None:
         from .code import missed_functions
 
         return missed_functions(config, image, log, known, prepare_split=prepare_split, checkpoint=checkpoint,
-                                expected_config=expected_config)
+                                expected_config=expected_config, executed_bodies=executed_bodies)
 
     def preserve_reimport_entries(self, net, project, result, image, rows, log=print):
         from .reimport_preserve import preserve
@@ -512,6 +562,11 @@ class Nintendo64(Console):
         from .packed_pointers import is_data
 
         return is_data(image, offset)
+
+    def import_nonpointer_ranges(self, image, segments):
+        from .packed_pointers import audio_payloads
+
+        return audio_payloads(image, segments)
 
     def up_front_guide(self, compiler: str) -> str:
         compiler = compiler.lower()  # (a fork of a public decomp: "project", its own build's)

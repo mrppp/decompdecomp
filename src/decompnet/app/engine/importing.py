@@ -13,7 +13,7 @@ import tempfile
 import threading
 import time
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from ... import consoles, scoring, seeds, toolchains
@@ -34,6 +34,30 @@ DEBUG_TYPES_FILE = "debug_types.h"
 HEADER_CHECK = "int decomp_header_check;"  # a source that needs nothing but the header to compile
 
 
+def _same_or_extended_analysis(project, image, digest):
+    """Keep verified old entries when a new analysis only appends programs."""
+    info = json.loads(project['config']).get('rom', {})
+    expected = info.get('analysis_sha1')
+    if expected == digest:
+        return True
+    name = info.get('file')
+    if not isinstance(name, str) or not isinstance(expected, str):
+        return False
+    root = Path(project['root']).resolve()
+    path = root / name
+    try:
+        if not path.resolve().is_relative_to(root) or path.is_symlink():
+            return False
+        old = path.read_bytes()
+    except (OSError, ValueError, RuntimeError):
+        return False
+    return bool(old) and hashlib.sha1(old).hexdigest() == expected.lower() and image.startswith(old)
+
+
+class _ReimportClaimBusy(NetworkError):
+    """A saved-source check must wait for the current claimant."""
+
+
 @contextmanager
 def _reimport_claim(net, slug, name, agent):
     """Release only the temporary claim made for this saved-source check."""
@@ -49,19 +73,41 @@ def _reimport_claim(net, slug, name, agent):
             # retains attribution without taking or releasing that other claim.
             held = db.execute('SELECT 1 FROM claims WHERE function_id=?', (fn['id'],)).fetchone()
             if held:
-                raise NetworkError(f'{name} is already claimed; its saved C is kept for a later check.')
+                raise _ReimportClaimBusy(f'{name} is already claimed.')
             if current is not None and current['status'] == 'open':
                 claimed = time.time()
                 net._open_claim(db, current, agent, claimed, net._project(slug))
+        previous = getattr(net._compile_ahead_local, 'reimport_claim', None)
+        if claimed is not None:
+            net._compile_ahead_local.reimport_claim = (fn['project_id'], fn['id'], agent.id, claimed)
         try:
             yield
         finally:
+            net._compile_ahead_local.reimport_claim = previous
             if claimed is not None:
                 with store.tx() as db:
                     deleted = db.execute('DELETE FROM claims WHERE function_id=? AND agent_id=? AND claimed_at=?',
                                          (fn['id'], agent.id, claimed)).rowcount
                     if deleted:
                         net._event(db, fn['project_id'], agent.id, 'release', fn['name'])
+
+
+@contextmanager
+def _queued_reimport_claim(net, slug, name, agent, log, check_cancel):
+    """Wait without holding the claimant's locks, and let the reimport be stopped."""
+    waiting = False
+    with ExitStack() as stack:
+        while True:
+            check_cancel()
+            try:
+                stack.enter_context(_reimport_claim(net, slug, name, agent))
+                break
+            except _ReimportClaimBusy:
+                if not waiting:
+                    log(f'{name}: waiting for its current claim before checking saved C.')
+                    waiting = True
+                time.sleep(0.2)
+        yield
 
 
 def pair_old_functions(rows, functions) -> dict:
@@ -89,26 +135,53 @@ def pair_old_functions(rows, functions) -> dict:
     return paired
 
 
-def _recreated_matches(net, pid, gone, same_analysis):
-    """Rejudge saved C if boundary repair recreated the same previously matched entry."""
-    if not same_analysis:
+def _preserve_moved_references(source, moved, symbols):
+    """Give saved C stable names for symbols whose new mapping changed their address."""
+    from ..function_names import rename_identifiers
+
+    replacements = {}
+    for name, address in moved.items():
+        if name not in source or rename_identifiers(source, {name: '__reimport_probe'}) == source:
+            continue
+        stem = f'reimport_ref_{address:08X}'
+        alias = stem
+        suffix = 1
+        while alias in symbols.by_name and symbols.by_name[alias].address != address:
+            alias = f'{stem}_{suffix}'
+            suffix += 1
+        if alias not in symbols.by_name:
+            symbols.add(Symbol(alias, address, 0, 'data'), alias=True, reindex=False)
+        replacements[name] = alias
+    return rename_identifiers(source, replacements) if replacements else source
+
+
+def _recreated_matches(net, pid, gone, compatible_analysis):
+    """Keep and rejudge saved C if boundary repair recreated the exact entry."""
+    if not compatible_analysis:
         return []
     store = net.project_store(pid)
-    old_matches = [old for old in gone.values()
-                   if old['status'] == 'matched' and old['matched_source'] and old['rom_offset'] is not None]
-    if not old_matches:
+    saved = [old for old in gone.values() if old['rom_offset'] is not None and
+             (old['status'] == 'matched' and old['matched_source'] or old['status'] == 'open' and old['best_source'])]
+    if not saved:
         return []
-    rows = store.all('SELECT name,rom_offset,vram,size,target,status FROM functions '
+    rows = store.all('SELECT id,name,rom_offset,vram,size,target,status FROM functions '
                      'WHERE project_id=? AND name IN (SELECT value FROM json_each(?))',
-                     pid, json.dumps([old['name'] for old in old_matches]))
+                     pid, json.dumps([old['name'] for old in saved]))
     by_name = {row['name']: row for row in rows}
     result = []
-    for old in old_matches:
+    for old in saved:
         row = by_name.get(old['name'])
         if (row is not None and row['status'] != 'matched'
                 and (row['rom_offset'], row['vram'], row['size'], row['target']) ==
                     (old['rom_offset'], old['vram'], old['size'], old['target'])):
-            result.append((old['name'], old['matched_source'], old['matched_agent_id']))
+            source=old['matched_source'] if old['status']=='matched' else old['best_source']
+            agent=old['matched_agent_id'] if old['status']=='matched' else old['best_agent_id']
+            # Keep it on the recreated row before the judge runs, so cancellation
+            # or an unavailable compiler cannot strand the source only in notes.
+            with store.tx() as db:
+                db.execute('UPDATE functions SET best_source=?,best_agent_id=?,best_score=MAX(1,COALESCE(n_insns,1))*100 '
+                           'WHERE id=? AND status=\'open\' AND best_source IS NULL',(source,agent,row['id']))
+            result.append((old['name'],source,agent))
     return result
 
 
@@ -237,9 +310,10 @@ class ImportMixin:
 
         analysis_sha1 = hashlib.sha1(rom).hexdigest()
         retained_reimport_snapshot = None
-        if reimport is not None and json.loads(reimport['config']).get('rom', {}).get('analysis_sha1') == analysis_sha1:
+        compatible_analysis = reimport is not None and _same_or_extended_analysis(reimport, rom, analysis_sha1)
+        if compatible_analysis:
             old_rows = self.project_store(reimport['id']).all(
-                'SELECT name,rom_offset,vram,size,target,unit FROM functions WHERE project_id=? ORDER BY id', reimport['id'])
+                'SELECT name,rom_offset,vram,size,target,unit,meta,gone_mark,status FROM functions WHERE project_id=? ORDER BY id', reimport['id'])
             if console.preserve_reimport_entries(self, reimport, res, rom, old_rows, log):
                 retained_reimport_snapshot = [tuple(row) for row in old_rows]
         if reimport is not None and console.recompiler is not None:
@@ -369,11 +443,12 @@ class ImportMixin:
                     arch=console.arch,big_endian=picked.big_endian,root=workdir,config=cfg,
                     existing=reimport["id"] if reimport is not None else None) as (db,pid):
                 same_analysis = False
+                moved_symbols = {}
                 if reimport is None:
                     old_functions, gone, old_names, old_types = {}, {}, [], {}
                 else:
                     if retained_reimport_snapshot is not None:
-                        current = db.execute('SELECT name,rom_offset,vram,size,target,unit FROM functions '
+                        current = db.execute('SELECT name,rom_offset,vram,size,target,unit,meta,gone_mark,status FROM functions '
                                              'WHERE project_id=? ORDER BY id', (pid,)).fetchall()
                         if [tuple(row) for row in current] != retained_reimport_snapshot:
                             raise NetworkError('The project entries changed during reimport. Retry with the current project.')
@@ -386,10 +461,10 @@ class ImportMixin:
                                and old_counts[r['vram']] == new_counts[r['vram']] == 1}
                     by_unit = {(r['unit'], r['vram']): r for r in rows}
                     by_name = {r["name"]: r for r in rows}
-                    # An improved overlay mapping can move a function's VRAM while its original image bytes
-                    # stay put. Reserve such matches by unique ROM offset before an unrelated function at the old
-                    # virtual address can take their identity. Only identical analysis images and entry bytes
-                    # are safe; changed extents are judged again. A name used by other code cannot be retained.
+                    # An improved overlay mapping can move a function or rename its unit while its original
+                    # image bytes stay put. Reserve unique ROM offsets before another function at the same
+                    # virtual address can take their identity. Changed extents are judged again, and a name
+                    # used by other code cannot be retained.
                     old_functions = {}
                     used_ids = set()
                     blocked_ids = set()
@@ -403,13 +478,14 @@ class ImportMixin:
                         order = 'big' if picked.big_endian else 'little'
                         for fn in res.functions:
                             old = by_offset.get(fn.rom)
-                            if (old is None or old['vram'] == fn.vram or not old['target'] or not fn.lines
+                            if (old is None or not old['target'] or not fn.lines
                                     or old['target'][:4] != fn.lines[0].word.to_bytes(4, order)):
                                 continue
                             if old['name'] in symbols.by_name and old['name'] != fn.name:
-                                # The old name now belongs to different code. Keep its saved C in notes rather
-                                # than silently assigning it to that code or creating a duplicate function name.
-                                blocked_ids.add(old['id'])
+                                # A moved entry's old name belongs to other code; don't assign its C there.
+                                # At the same VRAM, leave existing unit/name pairing to resolve the alias.
+                                if old['vram'] != fn.vram:
+                                    blocked_ids.add(old['id'])
                                 continue
                             old_functions[fn.name] = old
                             used_ids.add(old['id'])
@@ -425,6 +501,10 @@ class ImportMixin:
                             used_ids.add(old['id'])
                     paired = {o["id"] for o in old_functions.values()}
                     gone = {r["name"]: r for r in rows if r["id"] not in paired}
+                    if same_analysis:
+                        moved_symbols = {r['name']: r['address'] for r in db.execute(
+                            'SELECT name,address FROM symbols WHERE project_id=?', (pid,))
+                            if r['name'] in symbols.by_name and symbols.by_name[r['name']].address != r['address']}
                     # the names agents gave (functions and data), every one: matched C calls them by those names
                     old_names = [(r["address"], r["name"], r["size"], r["kind"]) for r in db.execute(
                         "SELECT name, address, size, kind FROM symbols WHERE project_id=? ORDER BY rowid", (pid,))
@@ -441,6 +521,9 @@ class ImportMixin:
                 shared_entries = intentional(res.functions, console, res.segments)
                 lost = []
                 for name, old in gone.items():
+                    if name in getattr(res, 'retained_join_archives', ()):
+                        # Keep the absorbed row and its ID for boundary history/undo.
+                        continue
                     for table in ("claims", "attempts", "twin_misses"):
                         db.execute(f"DELETE FROM {table} WHERE function_id=?", (old["id"],))
                     db.execute("UPDATE notes SET function_id=NULL, text=? || COALESCE(text, '') "
@@ -553,9 +636,21 @@ class ImportMixin:
                             "UPDATE functions SET size=?,n_insns=?,target=?,relocs=?,asm=?,unit=?,vram=?,rom_offset=?,meta=?,status=? "
                             "WHERE id=?",
                             (fn.size, n_insns, target.code, relocs, asm, unit, fn.vram, fn.rom, meta, status, old["id"]))
+                        source = old['matched_source'] if status == 'matched' else old['best_source'] if status == 'open' else None
+                        rebound = _preserve_moved_references(source, moved_symbols, symbols) if source else source
+                        if source and rebound != source:
+                            agent_id = old['matched_agent_id'] if status == 'matched' else old['best_agent_id']
+                            # Keep the original before rejudging; a stopped import must not lose saved C.
+                            db.execute('INSERT INTO notes(project_id,function_id,text,created_at) VALUES(?,?,?,?)',
+                                       (pid, old['id'], f"[{old['name']} before reimport: saved C]\n{source}", now))
+                            db.execute("UPDATE functions SET status='open',matched_source=NULL,matched_agent_id=NULL,"
+                                       "matched_at=NULL,best_source=?,best_agent_id=?,best_score=? WHERE id=?",
+                                       (rebound, agent_id, max(1, n_insns)*100, old['id']))
+                            rejudge.append((old['name'], rebound, agent_id))
+                            status = 'open'
                         if status != old["status"]:
                             db.execute("DELETE FROM claims WHERE function_id=?", (old["id"],))
-                        preserved += old["status"] == "matched" and bool(old["matched_source"])
+                        preserved += status == 'matched' and bool(old["matched_source"])
                     else:
                         source = agent_id = None
                         if (old is not None and (old['target'] == target.code
@@ -565,6 +660,19 @@ class ImportMixin:
                             source = old['matched_source'] if old['status'] == 'matched' else (
                                 old['best_source'] if same_analysis or old['vram'] != fn.vram else None)
                             if source:
+                                # Metadata can change while the body stays byte-identical. Keep the
+                                # source's private header for its required rejudge, as for unchanged targets.
+                                if (old['target'] == target.code and old['unit'] and
+                                        db.execute('SELECT 1 FROM context_versions WHERE project_id=? AND unit=? LIMIT 1',
+                                                   (pid, old['unit'])).fetchone()):
+                                    unit = old['unit']
+                                if (old['status'] == 'matched' and old['target'] == target.code
+                                        and old['vram'] == fn.vram and not previous_meta.get('uso')):
+                                    rebound = console.rebind_reimport_source(fn, source)
+                                    if rebound != source:
+                                        db.execute('INSERT INTO notes(project_id,function_id,text,created_at) VALUES(?,?,?,?)',
+                                                   (pid, old['id'], f"[{old['name']} before reimport: saved C]\n{source}", now))
+                                        source = rebound
                                 agent_id = old['matched_agent_id'] if old['status'] == 'matched' else old['best_agent_id']
                                 rejudge.append((old['name'], source, agent_id))
                         if not source and (saved := old['matched_source'] or old['best_source']):
@@ -641,14 +749,23 @@ class ImportMixin:
         # on an extent no C can match (boundary_repairs.apply_entry_fixes; each fix undoable in Review boundaries).
         from ..boundary_repairs import apply_entry_fixes
         try:
-            apply_entry_fixes(self, slug, log)
+            if compatible_analysis:
+                identities=[(r['rom_offset'],r['vram'],r['size'],r['target']) for r in gone.values()
+                            if r['rom_offset'] is not None and r['vram'] is not None and r['target']]
+                counts=Counter(identities)
+                preferred={(r['rom_offset'],r['vram'],r['size'],r['target']):r['name'] for r in gone.values()
+                           if r['rom_offset'] is not None and r['vram'] is not None and r['target']
+                           and counts[(r['rom_offset'],r['vram'],r['size'],r['target'])]==1}
+                apply_entry_fixes(self, slug, log, preferred_entries=preferred)
+            else:
+                apply_entry_fixes(self, slug, log)
         except NetworkError as e:
             log(f"function boundaries were not fixed automatically: {e}")
         if reimport is not None:
-            recovered = _recreated_matches(self, pid, gone, same_analysis)
+            recovered = _recreated_matches(self, pid, gone, compatible_analysis)
             if recovered:
                 rejudge.extend(recovered)
-                log(f'{len(recovered)} previously matched entries returned after boundary repair; their saved C will be checked again.')
+                log(f'{len(recovered)} saved entries returned after boundary repair; their C will be checked again.')
         # Automatic boundary fixes invalidate earlier shared-entry evidence.
         # Reprove it against the final stored split before a helper can claim it.
         from ..boundary_review import refresh_shared_entries
@@ -702,8 +819,28 @@ class ImportMixin:
             row = self.store.one("SELECT name FROM agents WHERE id=?", agent_id) if agent_id else None
             agent = self.attribution_agent(row["name"] if row else "you")
             try:
-                with _reimport_claim(self, slug, name, agent):
-                    matched += bool(self.attempt(agent, name, source, slug)["matched"])
+                with _queued_reimport_claim(self, slug, name, agent, log, check_cancel):
+                    current = self.project_store(pid).one(
+                        'SELECT id,status,matched_source FROM functions WHERE project_id=? AND name=?', pid, name)
+                    if current is not None and current['status'] == 'matched':
+                        if current['matched_source'] != source:
+                            with self.project_store(pid).tx() as db:
+                                db.execute('INSERT INTO notes(project_id,function_id,text,created_at) VALUES(?,?,?,?)',
+                                           (pid, current['id'], f"[{name} before reimport: saved C]\n{source}", time.time()))
+                        matched += 1
+                        continue
+                    result = self.attempt(agent, name, source, slug)
+                    if not result['matched']:
+                        proj = self.project_row(slug)
+                        fn = self._function(name, slug)
+                        rebound = self.console(proj).retry_reimport_source(self, proj, fn, source)
+                        if rebound and rebound != source:
+                            # The retry was proven privately; keep the original before recording it.
+                            with self.project_store(pid).tx() as db:
+                                db.execute('INSERT INTO notes(project_id,function_id,text,created_at) VALUES(?,?,?,?)',
+                                           (pid, fn['id'], f"[{name} before reimport: saved C]\n{source}", time.time()))
+                            result = self.attempt(agent, name, rebound, slug)
+                    matched += bool(result['matched'])
             except NetworkError as error:
                 log(f"{name}: {error}")
             row = self.project_store(pid).one("SELECT status FROM functions WHERE project_id=? AND name=?", pid, name)

@@ -36,7 +36,8 @@ PENALTY_DELETION = 100
 # 3: a branch whose target is the instruction its counterpart's target aligns with costs nothing (_aligned_branch).
 # 4: the judge places a candidate's own float literals where the ROM holds those bytes (#3563, #3566, #3640): bests
 # saved before were thousands off either way (one saved at 9660 judged 11530, another at 9846 judged 7616).
-SCORE_VERSION = 4
+# 5: a fixed ROM literal with identical linked bytes no longer pays for an automatic symbol spelling.
+SCORE_VERSION = 5
 # Off, the score is version 2's: tests and the measurement of the change read both from the same pair of objects.
 ALIGN_BRANCH_TARGETS = True
 
@@ -587,12 +588,22 @@ def _comparison_key(fn):
     return (fn.name, fn.arch, fn.big_endian, fn.cpu, bytes(fn.code), tuple(r.key() for r in fn.relocs))
 
 
-def score(target: FunctionObj, candidate: FunctionObj) -> DiffResult:
+def score(target: FunctionObj, candidate: FunctionObj, *, native=True) -> DiffResult:
     """Identical scoring without allocating diagnostic rows for ordinary misses."""
-    return _diff(target, candidate, details=False)
+    return _candidate_diff(target, candidate, details=False, native=native)
 
 
-def diff(target: FunctionObj, candidate: FunctionObj) -> DiffResult:
+def _candidate_diff(target, candidate, *, details=True, native=True):
+    if native and getattr(target, "native_judge", False) and native_mips_comparison(target, candidate):
+        from .rom.desktop_judge import direct_diff
+
+        result = direct_diff(target, candidate, details=details)
+        if result is not None:
+            return result
+    return _diff(target, candidate, details=details)
+
+
+def diff(target: FunctionObj, candidate: FunctionObj, *, native=True) -> DiffResult:
     # Advisory instruction comparisons only. Link verdicts and source locations are
     # computed by callers for the actual object, even when two C variants emit alike.
     session = compile_sessions.current()
@@ -605,7 +616,7 @@ def diff(target: FunctionObj, candidate: FunctionObj) -> DiffResult:
             from .compile_timing import add
             add('comparison_hits', 1)
             return DiffResult(cached.score, cached.max_score, list(cached.rows), cached.bytes_match)
-    result = _diff(target, candidate)
+    result = _candidate_diff(target, candidate, native=native)
     if key is not None and result.score > 0 and not result.bytes_match:
         # Bound both retained machine bytes and potentially large diagnostic rows.
         size = len(repr((key, result)).encode())
@@ -640,11 +651,94 @@ def native_mips_comparison(target: FunctionObj, candidate: FunctionObj) -> bool:
 
 def score_evidence(target: FunctionObj, candidate: FunctionObj) -> ScoreEvidence:
     native = mips_comparer.get()
+    if native is None and getattr(target, "native_judge", False):
+        from .rom.desktop_judge import direct_evidence
+
+        native = direct_evidence
     if native is not None and native_mips_comparison(target, candidate):
         result = native(target, candidate, ALIGN_BRANCH_TARGETS)
         if result is not None:
             return ScoreEvidence(**result)
     return _diff(target, candidate, details=False, evidence=True)
+
+
+def _diff_rust(
+    t_ins: list[Insn],
+    c_ins: list[Insn],
+    target: FunctionObj,
+    candidate: FunctionObj,
+    bytes_match: bool,
+    *,
+    details: bool = True,
+    evidence: bool = False,
+) -> DiffResult | ScoreEvidence | None:
+    """Run `decomp-mcp-gateway scoring-diff` when available; return None on missing binary or error."""
+    import json
+    import subprocess
+
+    from .app import mcp_gateway
+
+    exe = mcp_gateway.program()
+    if exe is None:
+        return None
+    payload = {
+        "arch": target.arch,
+        "target_name": target.name,
+        "candidate_name": candidate.name,
+        "target": [
+            {
+                "offset": i.offset,
+                "mnemonic": i.mnemonic,
+                "operands": i.operands,
+                "text": i.text,
+                "encoding_hex": i.encoding.hex(),
+            }
+            for i in t_ins
+        ],
+        "candidate": [
+            {
+                "offset": i.offset,
+                "mnemonic": i.mnemonic,
+                "operands": i.operands,
+                "text": i.text,
+                "encoding_hex": i.encoding.hex(),
+            }
+            for i in c_ins
+        ],
+        "bytes_match": bool(bytes_match),
+        "align_branches": bool(ALIGN_BRANCH_TARGETS),
+        "details": bool(details),
+        "evidence": bool(evidence),
+    }
+    try:
+        proc = subprocess.run(
+            [str(exe), "scoring-diff"],
+            input=json.dumps(payload),
+            text=True,
+            capture_output=True,
+            timeout=60,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    try:
+        raw = json.loads(proc.stdout)
+    except ValueError:
+        return None
+    if evidence:
+        return ScoreEvidence(
+            operand_penalty=int(raw["operand_penalty"]),
+            missing={str(k): int(v) for k, v in raw["missing"].items()},
+            extra={str(k): int(v) for k, v in raw["extra"].items()},
+            bytes_match=bool(raw["bytes_match"]),
+        )
+    return DiffResult(
+        score=int(raw["score"]),
+        max_score=int(raw["max_score"]),
+        rows=[(str(m), str(t), str(c)) for m, t, c in raw["rows"]],
+        bytes_match=bool(raw["bytes_match"]),
+    )
 
 
 def _diff(target: FunctionObj, candidate: FunctionObj, *, details=True, evidence=False):
@@ -654,6 +748,9 @@ def _diff(target: FunctionObj, candidate: FunctionObj, *, details=True, evidence
     c_ins = disassemble(candidate, target.cpu)  # a candidate is the target's processor
     max_score = max(1, len(t_ins)) * PENALTY_INSERTION
     bytes_match = target_fingerprint == candidate.fingerprint()
+    rust = _diff_rust(t_ins, c_ins, target, candidate, bytes_match, details=details, evidence=evidence)
+    if rust is not None:
+        return rust
 
     alignment = instruction_alignment.opcodes([i.mnemonic for i in t_ins], [i.mnemonic for i in c_ins])
     rows: list[tuple[str, str, str]] = []

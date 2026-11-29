@@ -593,12 +593,14 @@ def register(app: App) -> None:
             result=rom_explorer.listing(net,slug)
             view_cache.save(net,proj,'rom-explorer',result)
             return result
+        scene = rom_explorer.scene_request(data.get('scene'))
         # Reserve discovery and start atomically: double clicks and two windows
         # must attach to the same project job rather than launch duplicate scans.
         with jobs._lock:
             active = jobs.active(('rom-explorer',), project=slug)
-            if active:return {'job':active['id']}
-            return {'job':jobs.start('rom-explorer',lambda log:rom_explorer.run(net,slug,log),project=slug,
+            if active and scene is None:return {'job':active['id']}
+            return {'job':jobs.start('rom-explorer',lambda log:rom_explorer.run(net,slug,log) if scene is None
+                                     else rom_explorer.run(net,slug,log,scene),project=slug,
                                      cancel_message='ROM scan stopped. The previous completed map and notes are retained.')}
 
     def p_rom_annotation(slug, request, data):
@@ -707,8 +709,10 @@ def register(app: App) -> None:
         return {"job":jobs.start('reviewed-code-recovery',lambda log:run(net,slug,data.get('changes'),log))}
 
     def g_code_audit(slug, request, data):
-        from ..code_audit_reviews import decorated, load
-        return decorated(load(net,net.project_row(slug)['id']))
+        from ..code_audit_reviews import page
+        try:number=int(request.query_params.get('page','0'))
+        except ValueError:raise NetworkError('Choose a valid code-audit page.')
+        return page(net,net.project_row(slug)['id'],number,request.query_params.get('show_reviewed')=='1')
 
     def p_code_audit_review(slug, request, data):
         from ..code_audit_reviews import review
@@ -842,7 +846,18 @@ def register(app: App) -> None:
     def p_open(slug, request, data):
         if app.web_login and not secrets.compare_digest(window.request_token(request), app.secret):
             return {'ok':False, 'message':'Project folder on the server: '+str(net.project_row(slug)['root'])}
-        why = hostenv.open_folder(Path(net.project_row(slug)["root"]))
+        project = net.project_row(slug)
+        root = Path(project["root"]).resolve()
+        if data.get('original'):
+            reference = json.loads(project['config']).get('rom_reference') or {}
+            checkout = reference.get('checkout')
+            if not isinstance(checkout, str) or not checkout:
+                return {'ok':False, 'message':'This project has no original public checkout.'}
+            original = Path(checkout).resolve()
+            if original not in root.parents or not original.is_dir():
+                return {'ok':False, 'message':'The original public checkout is unavailable.'}
+            root = original
+        why = hostenv.open_folder(root)
         return {"ok": why is None, "message": why}
 
     def p_delete(slug, request, data):
@@ -1329,11 +1344,11 @@ def register(app: App) -> None:
 
         with net.progress.view():
             net.project_row(slug)
-        if slug in net.links:
-            raise ValueError('Run cross-game checks on the room host.')
         check = Job()
         check.promote()
         check.ordered.set()
+        check.donor_workers, check.donor_maximum, check.donor_compile_slots = maintenance_tasks.donor_options(
+            data.get('workers', 0), data.get('maximum_throughput', False), data.get('compile_slots', 0))
         paused = None
 
         def work(log):

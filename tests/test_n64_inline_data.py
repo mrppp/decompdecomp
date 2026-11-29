@@ -1,7 +1,9 @@
 """Proven literal spans split text while retaining every original byte."""
 
 import hashlib
+import struct
 
+import pytest
 import yaml
 
 from decompnet.consoles.n64 import inline_data
@@ -225,6 +227,25 @@ def test_unentered_call_word_between_return_and_frame_is_data():
     assert not list(inline_data._unentered_call_words(image, ranges))
 
 
+def test_dead_call_fragment_cannot_split_a_closed_called_frame():
+    import struct
+
+    image = bytearray(256)
+    jal = lambda offset: 0x0c000000 | ((0x80000000+offset)>>2)&0x3ffffff
+    struct.pack_into('>3I', image, 16, jal(128), 0, jal(128))
+    struct.pack_into('>6I', image, 32, 0x03e00008, 0x27bd0020, jal(148), 0x2407001a,
+                     0x3c048007, 0x27bdffe0)
+    struct.pack_into('>3I', image, 56, 0xafbf001c, 0x03e00008, 0x27bd0020)
+    struct.pack_into('>10I', image, 128, 0x27bdffe0, 0xafb10010, 0xafbf001c, 0x24020001, 0x10400001, 0x00408821,
+                     0x8fbf001c, 0x8fb10010, 0x03e00008, 0x27bd0020)
+    ranges = [(0, len(image), 0x80000000)]
+    assert list(inline_data._unentered_call_fragments(image, ranges)) == [(40, 52)]
+    for at, value in ((0, jal(40)), (4, 0x8000002c), (16, 0), (144, 0)):
+        damaged = bytearray(image)
+        struct.pack_into('>I', damaged, at, value)
+        assert not list(inline_data._unentered_call_fragments(damaged, ranges))
+
+
 def test_unentered_invalid_jump_before_closed_frame_is_data():
     import struct
 
@@ -242,3 +263,51 @@ def test_unentered_invalid_jump_before_closed_frame_is_data():
     struct.pack_into('>I', image, 16, 0x0a7d2044)
     struct.pack_into('>I', image, 28, 0)
     assert not list(inline_data._unentered_invalid_jump_prefixes(bytes(image), ranges))
+
+
+def test_verified_table_at_segment_start_is_not_code(tmp_path, monkeypatch):
+    table = bytes(8) + b'pointer!' + bytes(16)
+    monkeypatch.setattr(inline_data, '_TABLES', ((table[:16].hex(), len(table), hashlib.sha256(table).hexdigest()),))
+    image = table + bytes.fromhex('27bdffe803e0000827bd0018')
+    config = tmp_path / 'game.yaml'
+    config.write_text(yaml.safe_dump(dict(segments=[
+        dict(type='code', start=0, vram=0x80000000, subsegments=[[0, 'c', 'bank']]), [len(image)],
+    ])))
+    inline_data.apply(config, image, lambda _: None)
+    assert code_ranges(config) == [(len(table), len(image), 0x80000000 + len(table))]
+    assert (0, len(table)) not in list(inline_data.spans(table[:-1] + b'?' + image[len(table):]))
+
+
+@pytest.mark.parametrize('case', ['valid', 'pointer', 'branch', 'not_noop', 'reserved', 'not_epilogue', 'alias'])
+def test_unentered_noop_before_graphics_bootstrap(monkeypatch, case):
+    from decompnet.consoles.n64 import inline_data, rsp_prefix
+
+    image = bytearray(0x200)
+    at, base = 0x7c, 0x80001000
+    struct.pack_into('>3I', image, at-8, 0x03e00008,
+                     0x27bd0058 if case != 'not_epilogue' else 0, 0x24020001 if case == 'not_noop' else 0x0021027b if case == 'reserved' else 0x0001027b)
+    if case == 'pointer':struct.pack_into('>I', image, 0x20, base+at)
+    if case == 'branch':struct.pack_into('>I', image, 0x20, 0x08000000 | (((base+at)>>2)&0x3ffffff))
+    ranges = [(0, len(image), base)]
+    if case == 'alias':ranges.append((0, len(image), base+0x1000))
+    monkeypatch.setattr(rsp_prefix, 'graphics_spans', lambda _: [(at+4, at+0x80)])
+    assert list(inline_data.unentered_rsp_markers(image, ranges)) == ([(at, at+4)] if case == 'valid' else [])
+
+
+@pytest.mark.parametrize('case', ['valid', 'pointer', 'branch', 'alias', 'not_source', 'not_frame', 'unclosed'])
+def test_unentered_source_text_between_return_and_frame(monkeypatch, case):
+    from decompnet.arch import mips_code_recovery
+
+    image = bytearray(0x200)
+    start, base = 0x48, 0x80001000
+    image[start-8:start] = bytes.fromhex('03e0000800000000')
+    text = b'field:16;\r\n unsigned int field;' + b' '
+    assert len(text) == 32
+    image[start:start+32] = text if case != 'not_source' else b'X' * 32
+    struct.pack_into('>I', image, start+32, 0x27bdffe0 if case != 'not_frame' else 0)
+    if case == 'pointer':struct.pack_into('>I', image, 0x10, base+start)
+    if case == 'branch':struct.pack_into('>I', image, 0x10, 0x08000000 | (((base+start)>>2)&0x3ffffff))
+    ranges = [(0, len(image), base)]
+    if case == 'alias':ranges.append((0, len(image), base+0x1000))
+    monkeypatch.setattr(mips_code_recovery, 'called_extent', lambda *a, **k: None if case == 'unclosed' else 32)
+    assert list(inline_data._unentered_source_fragments(image, ranges)) == ([(start, start+32)] if case == 'valid' else [])

@@ -1,14 +1,16 @@
-"""Compile independent ROM variants ahead; judging and publication remain on the search lane."""
+"""Compile ROM variants ahead and pre-score random batches without recording a result."""
 import copy
 import functools
+import os
 import queue
 import threading
 import time
 from collections import deque
 from concurrent.futures import CancelledError, Future
 from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass
 
-from .. import compile_sessions, compile_sharing, compile_timing, compile_worker, compiler
+from .. import batch_compile, compile_sessions, compile_sharing, compile_timing, compile_worker, compiler
 from ..candidate_work import preparation as candidate_preparation
 
 
@@ -16,8 +18,18 @@ def _bucket(prefix, size):
     return f"{prefix}_{size if size <= 2 else '3_4' if size <= 4 else '5_8'}"
 
 
+@dataclass(frozen=True)
+class BatchJudgment:
+    compiled: compiler.CompileResult | batch_compile.CombinedCandidate
+    scope: tuple
+    candidate: object
+    diff: object
+    clean: bool
+
+
 class Ticket:
     started = False  # already running (a batch could not take it): another worker may compile it alone
+    batch_judgment = None
     batch = None  # (group, net, proj, header, fn) when it may compile with others (Pool._run_batch)
 
     def __init__(self, key, snapshot, run, check):
@@ -141,6 +153,19 @@ class Pool:
                 # an idle compile thread took each before its siblings were in the queue, and 94% of groups held one
                 # candidate (a run costs 15-20 ms, a batch member 1.4). Candidates queued singly still join as before.
                 if isinstance(item, list) and (self.batching <= 1 or item[0].batch[0] in self.unbatchable):
+                    # When candidates cannot share a combined translation unit (or remote=True),
+                    # dispatch them in parallel via the Rust candidate runner when available.
+                    if len(item) >= 2 and self._can_parallel_batch(item):
+                        group = [each for each in item if each.started or each.future.set_running_or_notify_cancel()]
+                        for each in group:
+                            each.started = False
+                        if len(group) >= 2 and self._run_parallel_batch(group):
+                            continue
+                        for each in group:
+                            each.started = True
+                            try:self.queue.put_nowait(each)
+                            except queue.Full:pending.append(each)
+                        continue
                     # (a function whose candidates cannot share a run: let every worker take one, as they always did)
                     for each in item:
                         try:self.queue.put_nowait(each)
@@ -200,14 +225,31 @@ class Pool:
             group[0].check()
             token = compile_timing.ORIGIN.set('batch')
             try:
-                with compiler.cancellable(group[0].check), compile_timing.collect(group[0].compile_counts, append=True):
-                    results = net._compile_batch(proj, header, [t.batch_source for t in group], fn)
+                options = os.environ
+                native = (getattr(net, "_judge_random_batch", None)
+                          if options.get("DECOMP_N64_BATCH_JUDGE") != "0"
+                          and options.get("DECOMP_N64_COMBINED_ELF") != "0"
+                          and all(getattr(ticket, "random_rewrite", False) for ticket in group) else None)
+                token_split = batch_compile.combined_judge.set(
+                    (lambda obj, count: native(fn, proj, obj, count=count)) if native else None)
+                try:
+                    with compiler.cancellable(group[0].check), compile_timing.collect(group[0].compile_counts, append=True):
+                        results = net._compile_batch(proj, header, [t.batch_source for t in group], fn)
+                finally:
+                    batch_compile.combined_judge.reset(token_split)
             finally:
                 compile_timing.ORIGIN.reset(token)
         except BaseException as error:
             for ticket in group:
                 ticket.future.set_exception(error)
             return
+        if results and os.environ.get("DECOMP_N64_BATCH_JUDGE") != "0":
+            for ticket, result in zip(group, results):
+                if isinstance(result, batch_compile.CombinedCandidate) and result.batch_verdict is not None:
+                    scope, verdict = result.batch_verdict
+                    ticket.batch_judgment = BatchJudgment(result, scope, *verdict)
+                    compile_timing.add("batch_judged", 1)
+            self._judge_random_batch(group, results, net, proj, fn)
         alone = sum(1 for index in range(len(group)) if not results or results[index] is None)
         if alone:
             compile_timing.add('batch_alone', alone)
@@ -215,6 +257,21 @@ class Pool:
             # It compiled, and none could be used: a function that refers to its file's own data. One by one.
             with self.lock:
                 self.unbatchable.add(group[0].batch[0])
+        alone_tickets = [ticket for index, ticket in enumerate(group) if not results or results[index] is None]
+        if len(alone_tickets) >= 2 and self._can_parallel_batch(alone_tickets):
+            for index, ticket in enumerate(group):
+                result = results[index] if results else None
+                if result is None:
+                    continue
+                if ticket.stopped.is_set():
+                    ticket.future.set_exception(CancelledError())
+                else:
+                    ticket.future.set_result(result)
+            if self._run_parallel_batch(alone_tickets):
+                return
+            for ticket in alone_tickets:
+                self._run_one(ticket)
+            return
         mine = None
         for index, ticket in enumerate(group):
             result = results[index] if results else None
@@ -232,6 +289,77 @@ class Pool:
                 ticket.future.set_result(result)
         if mine is not None:
             self._run_one(mine)
+
+    def _can_parallel_batch(self, tickets):
+        if len(tickets) < 2:
+            return False
+        batch_info = getattr(tickets[0], 'batch', None)
+        if batch_info is None:
+            return False
+        _, net, _, _, _ = batch_info
+        return hasattr(net, '_compile_parallel_batch') and all(
+            getattr(t, 'batch', None) is not None and t.batch[0] == batch_info[0]
+            for t in tickets
+        )
+
+    def _run_parallel_batch(self, group):
+        """Compile `group` in parallel via the Rust candidate runner.
+
+        Returns True if the group was handled (any individual `None` results are compiled
+        via `_run_one`), or False to fall back to the ordinary Python per-ticket path.
+        """
+        _, net, proj, header, fn = group[0].batch
+        compile_parallel = getattr(net, '_compile_parallel_batch', None)
+        if compile_parallel is None:
+            return False
+        try:
+            group[0].check()
+            token = compile_timing.ORIGIN.set('parallel_batch')
+            try:
+                with compiler.cancellable(group[0].check), compile_timing.collect(group[0].compile_counts, append=True):
+                    results = compile_parallel(
+                        proj, header, [t.batch_source for t in group], fn, max_concurrency=self.count
+                    )
+            finally:
+                compile_timing.ORIGIN.reset(token)
+        except BaseException as error:
+            for ticket in group:
+                ticket.future.set_exception(error)
+            return True
+        if results is None:
+            return False
+        for ticket, result in zip(group, results, strict=True):
+            if result is None:
+                self._run_one(ticket)
+            elif ticket.stopped.is_set():
+                ticket.future.set_exception(CancelledError())
+            else:
+                ticket.future.set_result(result)
+        return True
+
+    def _judge_random_batch(self, group, results, net, proj, fn):
+        judge = getattr(net, "_judge_random_batch", None)
+        if judge is None:
+            return
+        eligible = [(ticket, result) for ticket, result in zip(group, results)
+                    if result is not None and not isinstance(result, batch_compile.CombinedCandidate)
+                    and result.ok and result.obj and getattr(result, "batched", False)
+                    and getattr(ticket, "random_rewrite", False) and not ticket.stopped.is_set()]
+        if len(eligible) < 2:
+            return
+        # This is speculative. Any failure leaves the normal single-object judge available.
+        try:
+            with compile_timing.collect(group[0].compile_counts, append=True), compile_timing.phase("batch_judge"):
+                batch = judge(fn, proj, [result.obj for _, result in eligible])
+        except Exception:
+            return
+        if batch is None:
+            return
+        scope, verdicts = batch
+        for (ticket, result), verdict in zip(eligible, verdicts, strict=True):
+            if verdict is not None:
+                ticket.batch_judgment = BatchJudgment(result, scope, *verdict)
+                compile_timing.add("batch_judged", 1)
 
     def close(self):
         # Search chunk contexts cancel their own pending/running tickets first.
@@ -280,10 +408,11 @@ def chunk(search, agent, proj, fn, sources, fork):
                 snapshot = search.net._compile_snapshot(proj, fn, header, source)
                 ticket = Ticket(key[1], snapshot,
                                 lambda source=source:search.net._compile(proj, header, source, fn), check)
-                if hasattr(search.net, '_compile_batch'):
-                    # what batch_compile needs: the run's group (one function, one header) and this candidate
+                if hasattr(search.net, '_compile_batch') or hasattr(search.net, '_compile_parallel_batch'):
+                    # what batch_compile / parallel candidate runner needs: the run's group and this candidate
                     ticket.batch = ((id(search.net), proj['id'], fn['id'], header), search.net, proj, header, fn)
                     ticket.batch_source = source
+                    ticket.random_rewrite = True
                 tickets[source] = ticket
         with pool.window(list(tickets.values()), check):
             compile_timing.add('ahead_submitted', len(tickets))
