@@ -246,6 +246,23 @@ def test_dead_call_fragment_cannot_split_a_closed_called_frame():
         assert not list(inline_data._unentered_call_fragments(damaged, ranges))
 
 
+def test_unentered_call_prefix_cannot_split_a_closed_called_leaf():
+    import struct
+
+    image = bytearray(512)
+    jal = lambda offset: 0x0c000000 | ((0x80000000+offset) >> 2) & 0x3ffffff
+    struct.pack_into('>3I', image, 0, jal(256), 0, jal(256))
+    struct.pack_into('>9I', image, 32, 0x03e00008, 0x27bd0018, 0x8670002c, 0x86640040,
+                     jal(260), 0x27bdffe8, 0xafbf0010, 0x03e00008, 0x27bd0018)
+    struct.pack_into('>4I', image, 256, 0x24840001, 0x24820001, 0x03e00008, 0)
+    ranges = [(0, len(image), 0x80000000)]
+    assert list(inline_data._unentered_leaf_call_prefixes(image, ranges)) == [(40, 52)]
+    for at, value in ((12, jal(44)), (12, 0x8000002c), (12, jal(260)), (8, 0), (36, 0), (264, 0)):
+        damaged = bytearray(image)
+        struct.pack_into('>I', damaged, at, value)
+        assert not list(inline_data._unentered_leaf_call_prefixes(damaged, ranges))
+
+
 def test_unentered_invalid_jump_before_closed_frame_is_data():
     import struct
 
@@ -311,3 +328,39 @@ def test_unentered_source_text_between_return_and_frame(monkeypatch, case):
     if case == 'alias':ranges.append((0, len(image), base+0x1000))
     monkeypatch.setattr(mips_code_recovery, 'called_extent', lambda *a, **k: None if case == 'unclosed' else 32)
     assert list(inline_data._unentered_source_fragments(image, ranges)) == ([(start, start+32)] if case == 'valid' else [])
+
+
+def test_leading_code_pointer_table_can_target_same_code_range():
+    import struct
+
+    from decompnet.consoles.n64 import inline_data
+
+    base = 0x80300000
+    words = [base+0x40, base+0x44, base+0x48, 0x27bdffe8, 0x03e00008, 0x27bd0018]
+    image = struct.pack('>6I', *words) + bytes(0x80)
+    ranges = [(0, len(image), base)]
+    assert list(inline_data._leading_code_pointer_tables(image, ranges)) == [(0, 12)]
+    # A direct call into the apparent table establishes a real entry.
+    changed = bytearray(image)
+    struct.pack_into('>I', changed, 0x30, 0x0c000000 | ((base >> 2) & 0x03ffffff))
+    assert not list(inline_data._leading_code_pointer_tables(changed, ranges))
+    # A pointer into the table itself cannot validate it as a code-target table.
+    changed = bytearray(image)
+    struct.pack_into('>I', changed, 0, base+4)
+    assert not list(inline_data._leading_code_pointer_tables(changed, ranges))
+
+
+@pytest.mark.parametrize('case', ['valid', 'pointer', 'branch', 'alias', 'not_return', 'delay', 'no_audio'])
+def test_unentered_word_before_audio_microcode(monkeypatch, case):
+    from decompnet.consoles.n64 import inline_data, rsp_prefix
+
+    image = bytearray(0x200)
+    at, base = 0x7c, 0x80001000
+    struct.pack_into('>3I', image, at-8, 0 if case == 'not_return' else 0x03e00008,
+                     0x24020001 if case == 'delay' else 0, 0x655f7308)
+    if case == 'pointer':struct.pack_into('>I', image, 0x20, base+at)
+    if case == 'branch':struct.pack_into('>I', image, 0x20, 0x08000000 | (((base+at)>>2)&0x3ffffff))
+    ranges = [(0, len(image), base)]
+    if case == 'alias':ranges.append((0, len(image), base+0x1000))
+    monkeypatch.setattr(rsp_prefix, 'audio_spans', lambda _: [] if case == 'no_audio' else [(at+4, at+0x80)])
+    assert list(inline_data.unentered_audio_rsp_padding(image, ranges)) == ([(at, at+4)] if case == 'valid' else [])

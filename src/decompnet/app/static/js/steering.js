@@ -881,6 +881,7 @@ function renderAutopilot(ov) {
     if(log._workBar)log._workBar.hidden=true; // The visible stage bar already reports this job.
     stop.hidden = false; stop.disabled = true; stop.textContent = 'Starting…';
     const startedAt = Date.now();
+  allGamesSweep.startedAt = startedAt;
     let latestProgress = null;
     const updateElapsed = () => {
       if (S.slug !== slug) return;
@@ -891,7 +892,7 @@ function renderAutopilot(ov) {
     updateElapsed();
     const elapsedTimer = setInterval(updateElapsed, 1000);
     try {
-      const {job} = existingJob ? {job:existingJob} : await api('/api/cross-game/run', {method:'POST', body:{slug, workers:crossGameSettings.workers, maximum_throughput:crossGameSettings.maximum, compile_slots:crossGameSettings.compileSlots}});
+      const {job} = existingJob ? {job:existingJob} : await api('/api/cross-game/run', {method:'POST', body:{slug, workers:crossGameSettings.workers, maximum_throughput:crossGameSettings.maximum, compile_slots:crossGameSettings.compileSlots, donor_slug:crossGameSettings.donorSlug}});
       stop.disabled = false; stop.textContent = 'Stop'; run.textContent = 'Searching…';
       log._state = 'Searching other games';
       if (S.slug === slug) { $('crossGameState').textContent = log._state; $('crossGamePhaseStatus').textContent = 'Waiting for the search worker to report its current step…'; }
@@ -1030,24 +1031,79 @@ function renderAutopilot(ov) {
 
 let crossGameDrawerResults = null;
 
-/* "Match identical code in all games" (library_sweep.py): one job for the whole home, so it is followed whichever
+/* "Matches across all games" (library_sweep.py): one job for the whole home, so it is followed whichever
    project is open. Starting it while one runs (after the window reopened) follows the running one instead of starting
    another. It uses the search options' CPU settings. */
-const allGamesSweep = {following: false};
+const allGamesSweep = {following: false, stats: null, startedAt: 0};
+function renderAllGamesSweepSummary(stats) {
+  const summary = $("allGamesSweepSummary"), empty = $("allGamesSweepEmpty");
+  if (!summary) return;
+  if (!stats) { summary.innerHTML = ''; if (empty) empty.hidden = false; return; }
+  if (empty) empty.hidden = true;
+  const cells = [
+    `<button type="button" class="deep-metric" data-all-games-matches aria-haspopup="dialog"><b class="cross-match-count">${(stats.matched || 0).toLocaleString()}</b><span>Matched<span aria-hidden="true">↗</span></span></button>`,
+    `<div class="deep-metric"><b>${(stats.tried || 0).toLocaleString()}</b><span>Compiled</span></div>`,
+    `<div class="deep-metric"><b>${(stats.skipped || 0).toLocaleString()}</b><span>Already tried</span></div>`,
+  ];
+  if (stats.games != null) cells.push(`<div class="deep-metric"><b>${stats.games.toLocaleString()}</b><span>Games</span></div>`);
+  summary.innerHTML = `<div class="deep-sweep-counts" aria-label="Matches across all games results">${cells.join('')}</div>`;
+  const btn = summary.querySelector('[data-all-games-matches]');
+  if (btn) btn.onclick = () => openAllGamesSweepMatches();
+}
+async function openAllGamesSweepMatches() {
+  dialog('Matches across all games', `<p class="small muted">Verified byte matches found by the identical-code sweep across your games.</p><p id="allGamesDrawerStatus" class="small muted" role="status"></p><ol class="transfer-list" id="allGamesDrawerList"></ol>`, 'all-games-sweep-results');
+  const status = $('allGamesDrawerStatus'), list = $('allGamesDrawerList');
+  const active = () => S.dialogKind === 'all-games-sweep-results' && $('allGamesDrawerList') === list;
+  const finish = beginWork(status, 'Loading verified matches', [], '');
+  try {
+    const query = allGamesSweep.startedAt ? `?since=${encodeURIComponent(Math.floor(allGamesSweep.startedAt / 1000))}` : '';
+    const data = await api(`/api/library-sweep/matches${query}`);
+    if (!active()) return;
+    const rows = data.matches || [];
+    status.textContent = rows.length ? `${rows.length.toLocaleString()} verified ${rows.length === 1 ? 'match' : 'matches'}` : 'No verified matches recorded yet.';
+    list.innerHTML = rows.map(r => `<li class="transfer-item"><div class="transfer-row"><b>${esc(r.target)}</b> <span class="small muted">in ${esc(r.game)}</span></div><div class="small muted">from <code>${esc(r.source)}</code> in ${esc(r.source_game)}</div></li>`).join('');
+  } catch (error) {
+    if (active()) showJobError(status, `Could not load verified matches: ${error.message}`);
+  } finally {
+    finish();
+    if (status._workStatus?.dataset.state === 'done') status._workStatus.hidden = true;
+  }
+}
+function renderAllGamesSweepActive(items) {
+  const el = $("allGamesSweepActive");
+  if (!el) return;
+  if (!items || !items.length) { el.hidden = true; el.innerHTML = ''; return; }
+  el.hidden = false;
+  el.innerHTML = items.map(a => `<div class="deep-activity-card"><div class="deep-activity-head"><b>${esc(a.function || 'Working')}</b><span class="small muted">${Number(a.seconds || 0).toFixed(1)}s</span></div><div class="small muted">${esc(a.game || '')}</div><div class="small muted">${a.donor ? `from <code>${esc(a.donor)}</code>${a.donor_game ? ` in ${esc(a.donor_game)}` : ''}` : 'Checking candidates…'}</div></div>`).join('');
+}
 function renderAllGamesSweep() {
-  const run = $("allGamesSweepRun"), stop = $("allGamesSweepStop");
+  const panel = $("allGamesSweepPanel"), run = $("allGamesSweepRun"), stop = $("allGamesSweepStop"), toggle = $("allGamesSweepToggle"), body = $("allGamesSweepBody");
   if (!run) return;
+  if (panel) panel.hidden = false;
+  if (toggle && body && !toggle._wired) {
+    toggle._wired = true;
+    toggle.onclick = () => {
+      const open = toggle.getAttribute('aria-expanded') !== 'true';
+      toggle.setAttribute('aria-expanded', String(open));
+      body.hidden = !open;
+    };
+  }
   run.onclick = () => { if (!allGamesSweep.following) followAllGamesSweep(null); };
   run.hidden = allGamesSweep.following; stop.hidden = !allGamesSweep.following;
+  renderAllGamesSweepSummary(allGamesSweep.stats);
 }
 async function followAllGamesSweep(existing) {
-  const run = $("allGamesSweepRun"), stop = $("allGamesSweepStop"), log = $("allGamesSweepLog"), status = $("allGamesSweepStatus");
+  const run = $("allGamesSweepRun"), stop = $("allGamesSweepStop"), log = $("allGamesSweepLog"), status = $("allGamesSweepStatus"), state = $("allGamesSweepState");
   allGamesSweep.following = true;
+  allGamesSweep.stats = {matched: 0, tried: 0, skipped: 0};
+  renderAllGamesSweepSummary(allGamesSweep.stats);
   run.hidden = true; stop.hidden = false; stop.disabled = true; stop.textContent = 'Starting…';
+  if (state) state.textContent = 'Searching…';
   $("allGamesSweepWork").hidden = false;
   status.textContent = 'Finding identical code in your games…';
   showJobError(log, '');
   const startedAt = Date.now();
+  allGamesSweep.startedAt = startedAt;
   try {
     const job = existing || (await api('/api/library-sweep', {method: 'POST', body: {workers: crossGameSettings.workers, maximum_throughput: crossGameSettings.maximum, compile_slots: crossGameSettings.compileSlots}})).job;
     stop.disabled = false; stop.textContent = 'Stop';
@@ -1059,26 +1115,39 @@ async function followAllGamesSweep(existing) {
     const result = await followJob(job, log, (_lines, snapshot) => {
       const p = snapshot.progress || {}, elapsed = Math.max(0, Math.floor((Date.now() - startedAt) / 1000));
       const counted = Number(p.total) > 0 && p.done != null;
-      status.textContent = `${p.phase || 'Working'}${counted ? ` · ${Number(p.done).toLocaleString()} / ${Number(p.total).toLocaleString()}` : ''}${p.game ? ` · ${p.game}` : ''}`
-        + ` · ${(p.confirmed || 0).toLocaleString()} verified · ${(p.attempts || 0).toLocaleString()} compiled · ${(p.cached_skips || 0).toLocaleString()} already tried`
+      allGamesSweep.stats = {matched: p.confirmed || 0, tried: p.attempts || 0, skipped: p.cached_skips || 0};
+      renderAllGamesSweepSummary(allGamesSweep.stats);
+      renderAllGamesSweepActive(p.active || []);
+      const workers = Number(p.workers) > 1 ? ` · ${p.workers} parallel` : '';
+      status.textContent = `${p.phase || 'Working'}${counted ? ` · ${Number(p.done).toLocaleString()} / ${Number(p.total).toLocaleString()}` : ''}${p.game ? ` · ${p.game}` : ''}${workers}`
         + ` · ${Math.floor(elapsed / 60)}m ${elapsed % 60}s`;
     });
+    allGamesSweep.stats = {matched: result.matched || 0, tried: result.tried || 0, skipped: result.skipped || 0, games: (result.games || []).length};
+    renderAllGamesSweepSummary(allGamesSweep.stats);
     const games = (result.games || []).slice(0, 5).map(g => `${g.name} ${g.matched}`).join(', ');
-    status.textContent = `${result.matched.toLocaleString()} verified ${result.matched === 1 ? 'match' : 'matches'} in ${(result.games || []).length} games${games ? ` (${games}${result.games.length > 5 ? ', …' : ''})` : ''} · ${result.tried.toLocaleString()} compiled · ${result.skipped.toLocaleString()} already tried · ${result.functions.toLocaleString()} functions with identical code elsewhere.`;
+    status.textContent = `${result.matched.toLocaleString()} verified ${result.matched === 1 ? 'match' : 'matches'} in ${(result.games || []).length} games${games ? ` (${games}${result.games.length > 5 ? ', …' : ''})` : ''} · ${result.functions.toLocaleString()} functions with identical code elsewhere.`;
+    if (state) state.textContent = 'Complete';
     toast(`${result.matched} matches from identical code in your other games.`, 'match');
     if (S.slug) { await poll(false); refreshMap(); }
   } catch (error) {
-    status.textContent = /stopp|cancel/i.test(error.message) ? 'Stopped. Verified matches are saved.' : 'The search could not finish.';
+    const stopped = /stopp|cancel/i.test(error.message);
+    status.textContent = stopped ? 'Stopped. Verified matches are saved.' : 'The search could not finish.';
+    if (state) state.textContent = stopped ? 'Stopped' : 'Search could not finish';
     showJobError(log, error.message);
   } finally {
     allGamesSweep.following = false;
+    renderAllGamesSweepActive([]);
     run.hidden = false; stop.hidden = true; stop.textContent = 'Stop';
   }
 }
-// CPU settings for the next search of other games. Kept for the session; a running search keeps the ones it started with.
-const crossGameSettings = {workers: 0, maximum: false, compileSlots: 0};
+// CPU and donor settings for the next search of other games. Kept for the session; a running search keeps the ones it started with.
+const crossGameSettings = {workers: 0, maximum: false, compileSlots: 0, donorSlug: ""};
 function renderCrossGameOptionsSummary() {
   const s = crossGameSettings, parts = [];
+  if (s.donorSlug) {
+    const donor = (S.projects || []).find(p => p.slug === s.donorSlug);
+    parts.push(donor ? (donor.title || donor.name || donor.slug) : s.donorSlug);
+  }
   if (s.workers) parts.push(`${s.workers} workers`);
   if (s.compileSlots) parts.push(`${s.compileSlots} compiles`);
   if (s.maximum) parts.push("maximum CPU");
@@ -1087,13 +1156,18 @@ function renderCrossGameOptionsSummary() {
 }
 // start: opened from Start search, so its button starts the search (as the deep permuter's options do).
 function openCrossGameOptions(running, start = null) {
-  const cores = navigator.hardwareConcurrency || 0;
-  dialog("Matches from other games: search options", `<p class="small muted" id="crossGameOptionsHelp">${running ? "These settings are in use. Stop the search to change them." : "Changes apply when you start the next search."}</p><fieldset class="local-search-options" id="crossGameSettings"${running ? " disabled" : ""}><legend class="sr-only">Search options</legend><h3>CPU use</h3><label class="deep-sweep-repeat"><input id="crossGameMaximum" type="checkbox"><span>Maximum throughput<small>Use about one and a half search workers per CPU core${cores ? ` (${cores} detected)` : ""}, each with about four compiles in flight per core's share, at normal priority instead of background.</small></span></label><div class="local-search-option-pair"><label class="field"><span>Parallel search workers (1–256)</span><input id="crossGameWorkers" type="number" min="1" max="256" step="1" placeholder="auto"><small>How many functions are checked against other games at once. Blank: automatic, or the maximum-throughput count.</small></label><label class="field"><span>Concurrent compiles (1–256)</span><input id="crossGameCompileSlots" type="number" min="1" max="256" step="1" placeholder="auto"><small>Shared across all search workers, at least two each. Blank: two per worker, or four per core with maximum throughput.</small></label></div><p class="small muted">Every stage (same code, same name, similar code) checks this many functions at once; trials on one function stay in order.</p></fieldset><div class="row"><button type="button" class="primary" id="crossGameOptionsDone">${start && !running ? "Start search" : "Done"}</button></div>`, "cross-game-options");
+  const cores = typeof navigator !== "undefined" ? (navigator.hardwareConcurrency || 0) : 0;
+  const donors = (S.projects || []).filter(p => p.slug !== S.slug && p.room !== "guest");
+  const donorOptions = ['<option value="">All compatible games</option>', ...donors.map(p => `<option value="${esc(p.slug)}">${esc(p.title || p.name || p.slug)}</option>`)].join("");
+  dialog("Matches from other games: search options", `<p class="small muted" id="crossGameOptionsHelp">${running ? "These settings are in use. Stop the search to change them." : "Changes apply when you start the next search."}</p><fieldset class="local-search-options" id="crossGameSettings"${running ? " disabled" : ""}><legend class="sr-only">Search options</legend><h3>Donor game</h3><label class="field"><span>Focus on one game</span><select id="crossGameDonor">${donorOptions}</select><small>Optional. Limit this search to code from one other game instead of all compatible games.</small></label><h3>CPU use</h3><label class="deep-sweep-repeat"><input id="crossGameMaximum" type="checkbox"><span>Maximum throughput<small>Use about one and a half search workers per CPU core${cores ? ` (${cores} detected)` : ""}, each with about four compiles in flight per core's share, at normal priority instead of background.</small></span></label><div class="local-search-option-pair"><label class="field"><span>Parallel search workers (1–256)</span><input id="crossGameWorkers" type="number" min="1" max="256" step="1" placeholder="auto"><small>How many functions are checked against other games at once. Blank: automatic, or the maximum-throughput count.</small></label><label class="field"><span>Concurrent compiles (1–256)</span><input id="crossGameCompileSlots" type="number" min="1" max="256" step="1" placeholder="auto"><small>Shared across all search workers, at least two each. Blank: two per worker, or four per core with maximum throughput.</small></label></div><p class="small muted">Every stage (same code, same name, similar code) checks this many functions at once; trials on one function stay in order.</p></fieldset><div class="row"><button type="button" class="primary" id="crossGameOptionsDone">${start && !running ? "Start search" : "Done"}</button></div>`, "cross-game-options");
+  $("crossGameDonor").value = donors.some(p => p.slug === crossGameSettings.donorSlug) ? crossGameSettings.donorSlug : "";
+  projectPicker($("crossGameDonor"), { placeholder: "Search games…" });
   $("crossGameMaximum").checked = crossGameSettings.maximum;
   $("crossGameWorkers").value = crossGameSettings.workers || "";
   $("crossGameCompileSlots").value = crossGameSettings.compileSlots || "";
   const number = id => Math.max(0, Math.min(256, Math.trunc(Number($(id).value)) || 0));
   const read = () => {
+    crossGameSettings.donorSlug = $("crossGameDonor").value || "";
     crossGameSettings.workers = number("crossGameWorkers");
     crossGameSettings.compileSlots = number("crossGameCompileSlots");
     crossGameSettings.maximum = $("crossGameMaximum").checked;
@@ -2728,7 +2802,7 @@ function retryDeepUpdates(slug, version) {
     if (S.slug === slug && version === deepSweepProjectVersion && (!S.tab || S.tab === "matching")) return renderDeepSweep();
   }, 5000);
 }
-let deepMetricRows = [], deepMetricSlug = null, deepMetricResultStatus = {};
+let deepMetricRows = [], deepMetricSlug = null, deepMetricResultStatus = {}, deepDoneRows = null, deepDoneSlug = null, deepDoneLoading = false, deepDoneError = "";
 function deepAttentionReason(issue) {
   const error=String(issue.error || "Search stopped");
   if (/^no function ['"]/.test(error)) return "Function lookup failed during search";
@@ -2740,14 +2814,36 @@ function deepAttentionAction(issue) {
     : issue.action || "Open the function to inspect its saved C and compiler settings.";
 }
 
+async function loadDeepDone(slug) {
+  deepDoneSlug = slug;
+  deepDoneLoading = true;
+  deepDoneError = "";
+  renderDeepMetricDrawer();
+  try {
+    const data = await api(`/api/permuter/pass?slug=${encodeURIComponent(slug)}&view=done`);
+    if (S.slug !== slug || deepDoneSlug !== slug) return;
+    deepDoneRows = data.functions || [];
+    deepDoneError = "";
+  } catch (err) {
+    if (S.slug !== slug || deepDoneSlug !== slug) return;
+    deepDoneError = err.message || "Could not load completed functions.";
+  } finally {
+    if (deepDoneSlug === slug) {
+      deepDoneLoading = false;
+      renderDeepMetricDrawer();
+    }
+  }
+}
+
 function openDeepMetric(kind) {
   const slug = S.slug;
   if (!slug || $("deepSweepPanel").dataset.slug !== slug) return;
-  const titles = {matched:"Matched by deep permuter", improved:"Improved by deep permuter", active:"Searching now", eligible:"Eligible functions", attention:"Functions needing attention"};
+  const titles = {matched:"Matched by deep permuter", improved:"Improved by deep permuter", done:"Functions done", active:"Searching now", eligible:"Eligible functions", attention:"Functions needing attention"};
   if (!titles[kind]) return;
   dialog(titles[kind], "", "deep-metric:" + kind);
   deepMetricSlug = slug;
   $("dialogBody")._deepMetricHtml = null;
+  if (kind === "done") { loadDeepDone(slug); return; }
   renderDeepMetricDrawer();
   if (deepSweepSnapshot?.state === "running" && ["matched", "improved", "attention"].includes(kind)) renderDeepSweep();
 }
@@ -2755,18 +2851,19 @@ function renderDeepMetricDrawer() {
   if (!S.dialogKind?.startsWith("deep-metric:") || $("dialog").hidden) return;
   if (deepMetricSlug !== S.slug) { closeDialog(); return; }
   const kind = S.dialogKind.slice("deep-metric:".length), status = deepSweepSnapshot || {};
-  const active = kind === "active", attention = kind === "attention", eligible = kind === "eligible", body = $("dialogBody");
+  const active = kind === "active", attention = kind === "attention", eligible = kind === "eligible", doneView = kind === "done", body = $("dialogBody");
   if (kind === "improved") {
     if (body._deepMetricHtml && body._deepMetricSource === deepMetricResultStatus && body._deepMetricKind === kind) return;
     renderDeepImprovementTable(deepMetricResultStatus, body);
     body._deepMetricHtml = body.innerHTML; body._deepMetricSource = deepMetricResultStatus; body._deepMetricKind = kind;
     return;
   }
-  const source = active ? status.state === "running" ? status.progress?.workers : null : attention ? status.attention : eligible ? status.progress?.preparation : deepMetricRows;
-  if (body._deepMetricHtml && body._deepMetricSource === source && body._deepMetricKind === kind && (!eligible || body._deepMetricState === status.state)) return;
+  const source = doneView ? (deepDoneSlug === S.slug ? deepDoneRows : null) : active ? status.state === "running" ? status.progress?.workers : null : attention ? status.attention : eligible ? status.progress?.preparation : deepMetricRows;
+  if (body._deepMetricHtml && body._deepMetricSource === source && body._deepMetricKind === kind && (!eligible || body._deepMetricState === status.state) && (!doneView || (body._deepDoneLoading === deepDoneLoading && body._deepDoneError === deepDoneError))) return;
   body._deepMetricState = status.state;
+  body._deepDoneLoading = deepDoneLoading; body._deepDoneError = deepDoneError;
   body._deepMetricSource = source; body._deepMetricKind = kind;
-  const rows = eligible ? (source?.candidates || []).map(name => ({function:name}))
+  const rows = doneView ? (source || []) : eligible ? (source?.candidates || []).map(name => ({function:name}))
     : active || attention ? source || [] : deepMetricRows.filter(row => kind === "matched" ? row.new_score === 0 : row.new_score < row.starting_score);
   const checked = source?.checked || 0, total = source?.total || 0;
   const checkLabel = source?.done ? "Candidates checked" : status.state === "running" ? "Checking candidates" : "Candidate check ended";
@@ -2774,25 +2871,42 @@ function renderDeepMetricDrawer() {
   const checkDetails = source
     ? `<div class="compiler-queue-count"><span>${checkLabel} · ${checked.toLocaleString()} / ${total.toLocaleString()} · ${checkPercent}% · ${(source.eligible || 0).toLocaleString()} eligible${source.done ? "" : " so far"}</span><progress class="deep-sweep-bar" max="${Math.max(1, total)}" value="${total ? checked : Number(!!source.done)}" aria-label="Functions checked for search eligibility"></progress></div>`
     : "";
-  const intro = eligible ? "Functions found eligible in the latest candidate check. Select a function to inspect it."
+  const intro = doneView ? "Functions that finished a deep permuter search turn, most recent first. Select a function to inspect it."
+    : eligible ? "Functions found eligible in the latest candidate check. Select a function to inspect it."
     : attention ? "Searches that stopped for the current inputs. Open a function to inspect it; the reason and next step are shown below." : active ? "Live searches for this project. Select a function to inspect it."
     : "Saved deep-permuter results since the last metrics reset, across runs. Improved includes functions that reached a match.";
   // Failed searches and functions with no saved C are different problems with different fixes (the
   // panel's "need attention" count is the first group only), so the drawer names each group.
   const attentionHead = (row, i) => !attention ? "" : (i && (row.kind === "source") === (rows[i - 1].kind === "source") ? "" :
     `<li class="deep-attention-heading"><h4>${row.kind === "source" ? "No saved C to search" : "Searches that failed"} · ${rows.filter(r => (r.kind === "source") === (row.kind === "source")).length.toLocaleString()}</h4></li>`);
-  const html = `<p class="small muted">${intro}</p>` + (eligible ? checkDetails
-    : `<p><b>${rows.length.toLocaleString()} function${rows.length === 1 ? "" : "s"}</b></p>`) + (rows.length
+  const html = `<p class="small muted">${intro}</p>` + (doneView && deepDoneLoading && !rows.length
+    ? `<p class="deep-metric-empty">Loading completed functions…</p>`
+    : doneView && deepDoneError && !rows.length
+    ? `<p class="deep-metric-empty">${esc(deepDoneError)}</p>`
+    : (eligible ? checkDetails
+    : `<p><b>${rows.length.toLocaleString()} function${rows.length === 1 ? "" : "s"}</b>${doneView && deepDoneLoading ? ' <span class="small muted">· refreshing…</span>' : ""}</p>`) + (rows.length
     ? `<ul class="${eligible ? "deep-issue-functions" : "deep-metric-list"}">${rows.map((row, i) => {
       if (eligible) return `<li><button type="button" class="deep-issue-link mono" data-deep-metric-function="${i}">${esc(row.function)}<span aria-hidden="true">↗</span></button></li>`;
       const percent = n => n == null ? "—" : `${Number(n).toFixed(1)}%`;
+      if (doneView) {
+        const before = row.starting_percent_text || percent(row.starting_percent);
+        const after = row.best_percent_text || percent(row.best_percent);
+        const perms = `${(row.tested || 0).toLocaleString()} permutation${row.tested === 1 ? "" : "s"}`;
+        const gain = row.score_gain > 0 ? `Score ${row.starting_score.toLocaleString()} → ${row.best_score.toLocaleString()} (−${row.score_gain.toLocaleString()}${row.matched ? ", byte-for-byte match" : ""})`
+          : row.matched ? "Byte-for-byte match"
+          : row.starting_score != null && row.best_score != null ? `No score improvement (${row.best_score.toLocaleString()})`
+          : row.best_score != null ? `Score ${row.best_score.toLocaleString()}` : "No score recorded";
+        const reason = row.reason ? `<p class="small muted">Stopped: ${esc(row.reason)}</p>` : "";
+        const finished = row.completed_at ? `<p class="small muted">Completed: <time datetime="${esc(new Date(row.completed_at * 1000).toISOString())}">${esc(new Date(row.completed_at * 1000).toLocaleString())}</time></p>` : "";
+        return `<li><header><button type="button" class="ghost small-btn mono" data-deep-metric-function="${i}">${esc(row.function)}</button><span class="deep-metric-match">${esc(before)} → <b>${esc(after)}</b></span></header><p><b>${esc(perms)}</b> · ${esc(gain)}</p>${reason}${finished}</li>`;
+      }
       const before = active ? percent(row.starting_percent) : row.starting_percent_text || "—";
       const after = active ? percent(row.best_percent) : row.new_percent_text || "—";
       const info = attention ? deepAttentionReason(row) : active ? `${row.phase || "Searching"}${row.current_family ? " · " + row.current_family : ""} · ${(row.tested || 0).toLocaleString()} candidates tested`
         : `Score ${row.starting_score} → ${row.new_score}${row.new_score === 0 ? " · Byte-for-byte match" : ""}`;
       const updated = !active && row.updated_at ? `<p class="small muted">Last improvement: <time datetime="${esc(new Date(row.updated_at * 1000).toISOString())}">${esc(new Date(row.updated_at * 1000).toLocaleString())}</time></p>` : "";
       return `${attentionHead(row, i)}<li><header><button type="button" class="ghost small-btn mono" data-deep-metric-function="${i}">${esc(row.function)}</button>${attention ? "" : `<span class="deep-metric-match">${esc(before)} → <b>${esc(after)}</b></span>`}</header><p><b>${esc(info)}</b></p>${attention ? `<p class="small muted">${esc(deepAttentionAction(row))}</p><details><summary>Technical details</summary><p class="small mono">${esc(row.error || "No additional details.")}</p></details>` : updated}</li>`;
-    }).join("")}</ul>` : `<p class="deep-metric-empty">${eligible ? source ? "No eligible functions found in this check." : "Start a search to check candidates." : attention ? "No functions currently need attention." : active ? "No functions are being searched right now." : kind === "matched" ? "No matches from the deep permuter yet. Verified matches will appear here." : "No improvements from the deep permuter yet. Verified improvements will appear here."}</p>`);
+    }).join("")}</ul>` : `<p class="deep-metric-empty">${doneView ? "No functions have finished a deep permuter search yet." : eligible ? source ? "No eligible functions found in this check." : "Start a search to check candidates." : attention ? "No functions currently need attention." : active ? "No functions are being searched right now." : kind === "matched" ? "No matches from the deep permuter yet. Verified matches will appear here." : "No improvements from the deep permuter yet. Verified improvements will appear here."}</p>`));
   if (body._deepMetricHtml === html) return;
   const scrollTop = body.scrollTop;
   const focused = document.activeElement?.dataset?.deepMetricFunction;
@@ -2899,7 +3013,9 @@ function renderDeepThreadPlaceholder() {
 function renderDeepOptionsSummary() {
   if (typeof renderDeepThreadPlaceholder === "function") renderDeepThreadPlaceholder();
   const minutes = Number($("deepSweepMinutes").value) || 5;
-  $("deepSweepOptionsSummary").textContent = `${minutes} min per function${$("deepSweepMaximum").checked ? " · maximum CPU" : ""}${$("deepSweepRankCandidates").checked ? " · CPU ranking" : ""}${$("deepSweepLoop").checked ? " · looping" : ""}`;
+  const allRepairs = $("deepSweepAllRepairs").checked;
+  $("deepSweepMinutes").disabled = $("deepSweepVariants").disabled = allRepairs;
+  $("deepSweepOptionsSummary").textContent = `${allRepairs ? "every known repair" : `${minutes} min`} per function${$("deepSweepMaximum").checked ? " · maximum CPU" : ""}${$("deepSweepRankCandidates").checked ? " · CPU ranking" : ""}${$("deepSweepLoop").checked ? " · looping" : ""}`;
 }
 function setDeepRunVisibility(running) {
   $("deepSweepSettings").disabled = running;
@@ -2936,7 +3052,7 @@ function renderDeepQueueState(status) {
   const preparation = status.progress?.preparation;
   const preparing = running && preparation && !preparation.done;
   $("deepSweepEligible").textContent = preparation ? (preparation.eligible || 0).toLocaleString() : "—";
-  const done = status.queue_done || 0, total = done + left + blocked;
+  const done = status.completed ?? status.queue_done ?? 0, queueDone = status.queue_done || 0, total = queueDone + left + blocked;
   $("deepSweepQueueState").dataset.state = running ? "running" : stopped ? "stopped" : error ? "error" : "idle";
   $("deepSweepQueueTitle").textContent = running ? ""
     : stopped ? "Search stopped" : error ? "Search needs attention" : left && status.has_activity ? `Paused — ${left} function${left === 1 ? "" : "s"} available`
@@ -2956,7 +3072,7 @@ function renderDeepQueueState(status) {
   if (!running) { $("deepSweepStop").disabled = false; $("deepSweepStop").textContent = "Stop"; }
   $("deepSweepReset").disabled = running;
   $("deepSweepActive").textContent = status.statistics_pending && !running ? "—" : active.toLocaleString();
-  $("deepSweepDone").textContent = done.toLocaleString();
+  $("deepSweepDone").textContent = status.statistics_pending ? "—" : done.toLocaleString();
   $("deepSweepLeft").textContent = left.toLocaleString();
   for (const [id, count] of [["Paused", rotated], ["Blocked", blocked]]) {
     $("deepSweep" + id).textContent = count.toLocaleString();
@@ -2967,12 +3083,12 @@ function renderDeepQueueState(status) {
   const checked = status.progress?.functions_tested, liveMatches = status.progress?.matches;
   const run = running && status.loop ? `Pass ${status.progress?.cycle || 1} (looping)` : running ? "This run" : "Last run";
   $("deepSweepBar").max = Math.max(1, recovering ? recoveryTotal : total);
-  $("deepSweepBar").value = recovering ? status.progress.completed || 0 : done;
+  $("deepSweepBar").value = recovering ? status.progress.completed || 0 : queueDone;
   $("deepSweepBar").ariaLabel = recovering ? "Rechecking saved matches" : "Saved completed search turns";
   $("deepSweepBar").hidden = recovering ? !recoveryTotal : !total || !status.has_activity || status.statistics_pending;
   const savedProgress = status.statistics_pending ? "Loading saved totals…"
     : total && status.has_activity
-    ? `Saved progress: ${done.toLocaleString()} of ${total.toLocaleString()} search turns completed · ${left.toLocaleString()} remaining${blocked ? ` · ${blocked.toLocaleString()} need attention` : ""}`
+    ? `Saved progress: ${queueDone.toLocaleString()} of ${total.toLocaleString()} search turns completed · ${left.toLocaleString()} remaining${blocked ? ` · ${blocked.toLocaleString()} need attention` : ""}`
     : "";
   const emptyProgress = running ? preparing ? "" : "Preparing search…"
     : status.has_activity ? "No eligible functions remaining." : "No searches yet.";
@@ -2989,7 +3105,7 @@ function renderDeepQueueState(status) {
   $("deepSweepLoadingBar").ariaLabel = recovering ? "Looking for saved matches"
     : status.statistics_pending ? "Loading saved search totals" : "Searching functions";
   if (status.statistics_pending) {
-    for (const id of ["deepSweepMatched", "deepSweepImproved", "deepSweepLeft"]) $(id).textContent = "—";
+    for (const id of ["deepSweepMatched", "deepSweepImproved", "deepSweepDone", "deepSweepLeft"]) $(id).textContent = "—";
     $("deepSweepStart").textContent = "Start search";
   }
 }
@@ -3014,6 +3130,7 @@ async function renderDeepSweep() {
     deepSweepSnapshot = null;
     $("deepSweepThroughput").hidden = true; $("deepSweepThroughput").textContent = "";
     deepMetricRows = [];
+    deepDoneRows = null; deepDoneSlug = null; deepDoneLoading = false; deepDoneError = "";
     renderDeepMetricDrawer();
     delete panel.dataset.loadedSlug;
     for (const id of ["deepSweepBar", "deepActivitySection", "deepSweepLogSection"]) $(id).hidden = true;
@@ -3031,7 +3148,7 @@ async function renderDeepSweep() {
     $("deepSweepStart").hidden = false;
     $("deepSweepActive").textContent = "—";
     $("deepSweepRecipes").replaceChildren();
-    for (const id of ["deepSweepDone", "deepSweepLeft"]) $(id).textContent = "0";
+    $("deepSweepDone").textContent = "—";
     $("deepSweepBar").value = 0;
     $("deepSweepProgressText").textContent = "";
     $("deepSweepLeft").textContent = "—";
@@ -3057,6 +3174,7 @@ async function renderDeepSweep() {
       $("deepSweepFunctionThreads").value = status.threads_per_function || 1;
       $("deepSweepMaximum").checked = !!status.maximum_throughput;
       $("deepSweepRankCandidates").checked = !!status.rank_candidates;
+      $("deepSweepAllRepairs").checked = !!status.all_repairs;
       $("deepSweepOrder").value = status.function_order || "smart";
       $("deepSweepCompileSlots").value = status.compile_slots || "";
       $("deepSweepRepeat").checked = false;
@@ -3148,6 +3266,7 @@ async function followDeepSweep(slug, job) {
 $("deepSweepBlockedGroup").onclick = () => openDeepMetric("attention");
 $("deepSweepMetricMatched").onclick = () => openDeepMetric("matched");
 $("deepSweepMetricImproved").onclick = () => openDeepMetric("improved");
+$("deepSweepMetricDone").onclick = () => openDeepMetric("done");
 $("deepSweepMetricActive").onclick = () => openDeepMetric("active");
 $("deepSweepMetricEligible").onclick = () => openDeepMetric("eligible");
 $("deepSweepOptions").onclick = () => openDeepOptions();
@@ -3175,7 +3294,7 @@ async function startDeepSweep() {
   let job = null;
   const runAgain = deepSweepSnapshot?.has_activity && !deepSweepSnapshot.queue_left && !!deepSweepSnapshot.queue_done;
   try {
-    const result = await api("/api/permuter/pass", {method:"POST", body:{slug, action:"start", minutes:Number($("deepSweepMinutes").value), max_variants:Number($("deepSweepVariants").value), compiler_profiles:Number($("deepSweepProfiles").value), repeat:$("deepSweepRepeat").checked || runAgain, loop:$("deepSweepLoop").checked, threads:Number($("deepSweepThreads").value) || 0, threads_per_function:Number($("deepSweepFunctionThreads").value), maximum_throughput:$("deepSweepMaximum").checked, rank_candidates:$("deepSweepRankCandidates").checked, compile_slots:Number($("deepSweepCompileSlots").value) || 0, function_order:$("deepSweepOrder").value}});
+    const result = await api("/api/permuter/pass", {method:"POST", body:{slug, action:"start", minutes:Number($("deepSweepMinutes").value), max_variants:Number($("deepSweepVariants").value), compiler_profiles:Number($("deepSweepProfiles").value), repeat:$("deepSweepRepeat").checked || runAgain, loop:$("deepSweepLoop").checked, threads:Number($("deepSweepThreads").value) || 0, threads_per_function:Number($("deepSweepFunctionThreads").value), maximum_throughput:$("deepSweepMaximum").checked, rank_candidates:$("deepSweepRankCandidates").checked, all_repairs:$("deepSweepAllRepairs").checked, compile_slots:Number($("deepSweepCompileSlots").value) || 0, function_order:$("deepSweepOrder").value}});
     job = result.job;
     if (S.slug === slug) renderDeepQueueState(result);
   } catch (error) {

@@ -15,6 +15,10 @@
   stock OS and Onion, Tools/ for MinUI), with the project's ROM beside the program.
 - "steamdeck": the native build for the Steam Deck (steamdeck.py), in a window of its own (SDL3, full screen): a
   folder to copy to the Deck and add to Steam as a non-Steam game, with the project's ROM beside the program.
+- "retroid": the native build for 64-bit ARM Linux (retroid.py), full screen: a port for ROCKNIX on the Retroid
+  Pocket (ports/<Game>.sh and its folder), with the project's ROM beside the program.
+- "android": an installable, signed APK for 64-bit ARM Android 8.0+ (android.py): the Retroid Pocket's own system,
+  with the project's ROM inside. Made locally only: a workflow would have no ROM to put in it.
 
 The app and the browser build don't hold the ROM: each asks the player for their own. The Miyoo Mini's and the Steam
 Deck's folders do, copied from the project, since a handheld has nothing to ask with: it's the user's own device. Both go to the save repository's port/wasm/export/,
@@ -34,7 +38,7 @@ from pathlib import Path
 
 from ...network import NetworkError
 
-KINDS = {"app": "a standalone app", "window": "a standalone app with its own window", "web": "a browser build", "miyoo": "a Miyoo Mini SD card folder", "steamdeck": "a Steam Deck folder", "ios": "an iPhone/iPad Xcode project"}
+KINDS = {"app": "a standalone app", "window": "a standalone app with its own window", "web": "a browser build", "miyoo": "a Miyoo Mini SD card folder", "steamdeck": "a Steam Deck folder", "retroid": "a Retroid Pocket (ROCKNIX) port", "android": "an Android APK", "ios": "an iPhone/iPad Xcode project"}
 PACKING = "Packing the export"
 
 
@@ -263,14 +267,23 @@ def _game_c_only(inputs: dict) -> dict:
     return {k: v for k, v in inputs.items() if k != "recomp"}
 
 
+def _touch_layout(net, slug: str) -> dict | None:
+    """The project's touch controls (touch.py), or the default ones where it can't be read."""
+    from . import touch
+    try:
+        return touch.read(net, slug)
+    except Exception:  # noqa: BLE001  a project without a database row (a test, the command line): the default
+        return None
+
+
 def make(repo: Path, kind: str, dest: Path, *, console: str, title: str, rom: dict, rom_file: Path | None,
-         inputs: dict, simd: bool = False, log=print) -> tuple[Path, Path]:
+         inputs: dict, simd: bool = False, log=print, touch_layout: dict | None = None) -> tuple[Path, Path]:
     """Build the game in the save `repo` (only what changed) and pack it as `kind` into `dest` (replaced): (the
     folder, what to open in it). `inputs`: what the build takes besides the save (play.inputs); `rom`: the game's
     title, region and SHA-1, for the handhelds' READMEs; `rom_file`: the ROM the Miyoo Mini's and the Steam Deck's
     packs carry, or None (the player adds theirs)."""
     from ... import toolchains
-    from . import build, ios, miyoo, steamdeck, web
+    from . import android, build, ios, miyoo, retroid, steamdeck, web
 
     if kind == "window" and sys.platform != "darwin":
         raise NetworkError("An app with its own window is made on a Mac for now; on Linux and Windows, export the "
@@ -292,6 +305,21 @@ def make(repo: Path, kind: str, dest: Path, *, console: str, title: str, rom: di
         version = " ".join(x for x in (rom.get("title"), rom.get("region"), rom.get("sha1") and f"SHA-1 {rom['sha1']}") if x)
         folder = miyoo.package(program, dest, title, version, rom_file)
         return folder, folder / "README.txt"
+    if kind == "android":
+        steps = (*android.STEPS, PACKING)
+        program, glue = android.build(repo, console=console, log=log, steps=steps, runtime_image=rom_file, **inputs)
+        build.Progress(log, steps).start(PACKING)
+        log("packing and signing the Android APK")
+        folder = android.package(program, glue, dest, title, rom_file, touch_layout=touch_layout)
+        return folder, folder / "README.txt"
+    if kind == "retroid":
+        steps = (*retroid.STEPS, PACKING)
+        program = retroid.build(repo, console=console, log=log, steps=steps, runtime_image=rom_file, **inputs)
+        build.Progress(log, steps).start(PACKING)
+        log("packing the Retroid Pocket's port")
+        version = " ".join(x for x in (rom.get("title"), rom.get("region"), rom.get("sha1") and f"SHA-1 {rom['sha1']}") if x)
+        folder = retroid.package(program, dest, title, version, rom_file)
+        return folder, folder / "README.txt"
     if kind == "steamdeck":
         steps = (*steamdeck.STEPS, PACKING)
         program = steamdeck.build(repo, console=console, log=log, steps=steps, runtime_image=rom_file, **inputs)
@@ -305,19 +333,19 @@ def make(repo: Path, kind: str, dest: Path, *, console: str, title: str, rom: di
     build.Progress(log, steps).start(PACKING)
     if kind == "ios":
         log("packing the offline iPhone/iPad Xcode project")
-        return dest, ios.package(folder, dest, title)
+        return dest, ios.package(folder, dest, title, touch_layout=touch_layout)
     log("copying the browser build")
-    folder = web.export(folder, dest)
+    folder = web.export(folder, dest, touch_layout=touch_layout)
     _write(folder / "README.txt", README_WEB.format(title=title) + (README_WEB_SIMD if simd else ""))
     return folder, folder / "index.html"
 
 
 def export(net, slug: str, kind: str, log=print, simd: bool = False) -> dict:
-    """Build the project's game (only what changed) and export it as `kind` ("app", "window", "web", "ios", "miyoo" or "steamdeck"): {"kind",
+    """Build the project's game (only what changed) and export it as `kind` ("app", "window", "web", "ios", "miyoo", "steamdeck", "retroid" or "android"): {"kind",
     "folder", "path" (what to open), "files"}. `simd`: a browser build also carries the faster build for browsers
     with WebAssembly SIMD (web.SIMD), which the page plays where it can. The project's repository also gets the
     workflow that makes the same export on GitHub for each release (workflows.py)."""
-    from . import build, ios, miyoo, play, steamdeck, workflows
+    from . import android, build, ios, miyoo, play, retroid, steamdeck, touch, workflows
 
     if kind not in KINDS:
         raise NetworkError(f"export as one of: {', '.join(KINDS)}")
@@ -329,16 +357,22 @@ def export(net, slug: str, kind: str, log=print, simd: bool = False) -> dict:
     out.mkdir(parents=True, exist_ok=True)
     build._write(out / ".gitignore", "*\n")  # built from the game: never committed
     folder, path = make(repo, kind, out / kind, console=console, title=title, rom=cfg.get("rom", {}),
-                        rom_file=rom_file, inputs=inputs, simd=simd, log=log)
+                        rom_file=rom_file, inputs=inputs, simd=simd, log=log,
+                        touch_layout=_touch_layout(net, slug) if kind in touch.EXPORT_KINDS else None)
     files = sorted(str(p.relative_to(folder)) for p in folder.rglob("*") if p.is_file())
     size = sum((folder / f).stat().st_size for f in files)
     log(f"exported {KINDS[kind]} to {path} ({len(files)} files, {size / 1e6:.1f} MB)"
-        + ("; your ROM is in it" if kind in ("miyoo", "steamdeck") and any(f.endswith("/rom.z64") for f in files)
+        + ("; your ROM is in it" if kind == "android" or kind in ("miyoo", "steamdeck", "retroid")
+           and any(f.endswith("/rom.z64") for f in files)
            else "; the ROM isn't in it: the player chooses their own"))
     if kind == "miyoo":
         steps_for_player = miyoo.instructions(folder, title)
     elif kind == "steamdeck":
         steps_for_player = steamdeck.instructions(folder, title)
+    elif kind == "retroid":
+        steps_for_player = retroid.instructions(folder, title)
+    elif kind == "android":
+        steps_for_player = android.instructions(folder, title)
     elif kind == "ios":
         steps_for_player = ios.instructions(folder)
     elif kind == "web":
@@ -357,8 +391,10 @@ def export(net, slug: str, kind: str, log=print, simd: bool = False) -> dict:
                                     "Privacy & Security > Open Anyway): the app isn't signed by an Apple developer. "
                                     "\"How to open on a Mac.txt\" beside it says so for the player.")
     github = None
-    try:
-        github = workflows.write(repo, kind, sys.platform, workflows.manifest(net, slug, cfg, inputs, simd), log)
+    try:  # an APK holds the user's ROM, which a release workflow doesn't have: no workflow for it
+        if kind != "android":
+            github = workflows.write(repo, kind, sys.platform, workflows.manifest(net, slug, cfg, inputs, simd),
+                                     log)
     except Exception as error:  # noqa: BLE001  the export itself is done; only its workflow is missing
         log(f"the export is done, but its GitHub workflow wasn't added: {error}")
     if github:
@@ -449,6 +485,7 @@ def export_from_save(repo: Path, kind: str, out: Path, ultralib: bool = False, l
               "library_names": dict(data.get("library_names") or {}), "recomp": None}
     title = data.get("title") or repo.name
     folder, path = make(repo, kind, Path(out).resolve(), console=data.get("console") or "n64", title=title,
-                        rom=data.get("rom") or {}, rom_file=None, inputs=inputs, simd=bool(data.get("simd")), log=log)
+                        rom=data.get("rom") or {}, rom_file=None, inputs=inputs, simd=bool(data.get("simd")), log=log,
+                        touch_layout=data.get("touch"))
     log(f"exported {KINDS[kind]} to {path}")
     return folder
