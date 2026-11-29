@@ -1,6 +1,8 @@
 """Bounded MIPS indirect-transfer evidence. No guessed mapping becomes an executable edge."""
 
 import struct
+from bisect import bisect_left, bisect_right
+from collections import defaultdict
 
 MAX_ENTRIES=256
 MAX_CALLS=512
@@ -182,16 +184,123 @@ def _ido_register_guard(image,start,at,order):
     return None
 
 
-def _guard_slot(word, index, condition):
+def _guard_slot(word, index, condition, cpu=''):
     # Unrelated integer and FP operations can fill an IDO scheduler slot.
     return (not word or word >> 21 == 0x57d
             or word & 0xfc1f07ff in (33, 37) and (word >> 11) & 31 not in (index, condition)
+            or cpu == 'vr4300' and word & 0xfc1f07ff == 45 and (word >> 11) & 31 not in (index, condition)
             or word >> 26 in (9, 10, 11, 12, 13, 14) and (word >> 16) & 31 not in (index, condition)
-            # FP multiply and move cannot change either general-purpose guard register.
-            or word & 0xffe0003f in (0x46000002, 0x46000006))
+            # A scheduled load may fill the same gap if it preserves both
+            # registers used by the bounds check and table index.
+            or word >> 26 == 35 and (word >> 16) & 31 not in (index, condition)
+            # These FP operations cannot change either general-purpose guard register.
+            or word & 0xffe0003f in (0x46000001, 0x46000002, 0x46000006))
 
 
-def jump_table(image,start,end,vram,at,order,ranges=(),mappings=(),*,reader=None, allow_saved_base=False):
+def _guard_stack_save(image, start, guard, word, order):
+    """Allow a callee-save spill inside an unchanged, bounded stack frame."""
+    import rabbitizer
+
+    from .mips import _mips_uses
+
+    first = int.from_bytes(image[start:start+4], order)
+    if first >> 16 != 0x27bd or not first & 0x8000:
+        return False
+    frame = (-first) & 0xffff
+    op, base, reg, offset = word >> 26, (word >> 21) & 31, (word >> 16) & 31, word & 0xffff
+    width = 4 if op == 43 and reg in (*range(16, 24), 30, 31) else 8 if op == 61 and 20 <= reg <= 30 else 0
+    if not width or base != 29 or not 8 <= frame <= 0x1000 or frame % 8 or offset+width > frame or offset % width:
+        return False
+    for at in range(start+4, guard, 4):
+        item = int.from_bytes(image[at:at+4], order)
+        ins = rabbitizer.Instruction(item)
+        uses = _mips_uses(item, '')
+        if not ins.isValid() or ins.hasDelaySlot() or uses is None or 29 in uses[1]:
+            return False
+    return True
+
+
+def _prescaled_guard(image, start, end, at, order, vram):
+    """A prior branch always scales the index in its delay slot before the guard."""
+    if at-start < 40:
+        return None
+    early, scale, const, fp, nop, bound, branch, hi, add, load, jump, slot = [
+        int.from_bytes(image[p:p+4], order) for p in range(at-40, at+8, 4)]
+    guard = at-20
+    index, condition, count = (bound >> 21) & 31, (bound >> 16) & 31, bound & 0xffff
+    scaled, base, dest = (scale >> 11) & 31, (hi >> 16) & 31, (jump >> 21) & 31
+    temp = (const >> 16) & 31
+    if (early >> 26 not in (4, 5) or at-36+signed(early)*4 != guard
+            or scale >> 26 or scale & 63 or (scale >> 6) & 31 != 2
+            or (scale >> 16) & 31 != index or (scale >> 21) & 31
+            or const >> 26 != 15 or temp in (0, index, scaled)
+            or fp & 0xffe007ff != 0x44800000 or (fp >> 16) & 31 != temp or nop
+            or bound >> 26 != 11 or not 0 < count <= MAX_ENTRIES or not index or not condition
+            or not scaled or scaled == index or condition in (index, scaled) or branch >> 26 != 4
+            or {(branch >> 21) & 31, (branch >> 16) & 31} != {0, condition}
+            or hi >> 26 != 15 or not base or base in (index, scaled)
+            or add >> 26 or add & 63 != 33 or (add >> 11) & 31 != base
+            or {(add >> 21) & 31, (add >> 16) & 31} != {base, scaled}
+            or load >> 26 != 35 or (load >> 21) & 31 != base or (load >> 16) & 31 != dest
+            or jump & 0xfc1fffff != 8 or not dest or slot):
+        return None
+    # No local edge may enter after the scale or bypass it on the way to the guard.
+    for pc in range(start, end-3, 4):
+        if pc == at-40:
+            continue
+        word = int.from_bytes(image[pc:pc+4], order)
+        op = word >> 26
+        if op in (1, 4, 5, 6, 7, 20, 21, 22, 23) or op == 17 and (word >> 21) & 31 == 8:
+            target = pc+4+signed(word)*4
+        elif op in (2, 3):
+            target = start+(((((vram+pc-start+4) & 0xf0000000) | ((word & 0x3ffffff) << 2)))-vram)
+        else:
+            continue
+        if at-40 < target <= guard:
+            return None
+    return guard, branch, count, (((hi & 0xffff) << 16)+signed(load)) & 0xffffffff
+
+
+def _prechecked_guard(image, start, end, at, order, vram):
+    """A separate guarded exit precedes the ordinary bounds check."""
+    if at-start < 36:
+        return None
+    bound, mask, early, early_slot, branch, scale, hi, add, load, jump, slot = [
+        int.from_bytes(image[p:p+4], order) for p in range(at-36, at+8, 4)]
+    index, condition, count = (bound >> 21) & 31, (bound >> 16) & 31, bound & 0xffff
+    masked = (mask >> 16) & 31
+    scaled, base, dest = (scale >> 11) & 31, (hi >> 16) & 31, (jump >> 21) & 31
+    guard = at-24  # immediately before the bounds branch
+    if (bound >> 26 != 11 or not 0 < count <= MAX_ENTRIES or not index or not condition
+            or condition == index or mask >> 26 != 12 or not masked or masked in (index, condition)
+            or early >> 26 != 4 or {(early >> 21) & 31, (early >> 16) & 31} != {0, masked}
+            or early_slot or branch >> 26 != 4
+            or {(branch >> 21) & 31, (branch >> 16) & 31} != {0, condition}
+            or at-24+signed(early)*4 != at-16+signed(branch)*4
+            or scale >> 26 or scale & 63 or (scale >> 6) & 31 != 2
+            or (scale >> 16) & 31 != index or (scale >> 21) & 31
+            or not scaled or scaled == condition or hi >> 26 != 15
+            or not base or base in (index, scaled)
+            or add >> 26 or add & 63 != 33 or (add >> 11) & 31 != base
+            or {(add >> 21) & 31, (add >> 16) & 31} != {base, scaled}
+            or load >> 26 != 35 or (load >> 21) & 31 != base or (load >> 16) & 31 != dest
+            or jump & 0xfc1fffff != 8 or not dest or slot):
+        return None
+    for pc in range(start, end-3, 4):
+        word = int.from_bytes(image[pc:pc+4], order)
+        op = word >> 26
+        if op in (1, 4, 5, 6, 7, 20, 21, 22, 23) or op == 17 and (word >> 21) & 31 == 8:
+            target = pc+4+signed(word)*4
+        elif op in (2, 3):
+            target = start+(((((vram+pc-start+4) & 0xf0000000) | ((word & 0x3ffffff) << 2)))-vram)
+        else:
+            continue
+        if at-36 < target <= guard:
+            return None
+    return guard, branch, count, (((hi & 0xffff) << 16)+signed(load)) & 0xffffffff
+
+
+def jump_table(image,start,end,vram,at,order,ranges=(),mappings=(),*,reader=None, allow_saved_base=False, cpu=''):
     """Recognize one exact guard/scale/LUI/add/load/JR idiom (its scale in the guard's delay slot or after it),
     with no interior entry. Import data classification may also follow an early saved-register base."""
     if at+8>end:return None
@@ -220,15 +329,17 @@ def jump_table(image,start,end,vram,at,order,ranges=(),mappings=(),*,reader=None
             words = [int.from_bytes(image[p:p+4], order) for p in range(previous, guard, 4)] + [bound]
             for offset in range(len(words) - 2, -1, -1):
                 prior = words[offset]
-                if prior >> 26 == 11 and all(_guard_slot(word, (prior >> 21) & 31, (prior >> 16) & 31)
-                                             for word in words[offset + 1:]):
+                if prior >> 26 == 11 and all(
+                        _guard_slot(word, (prior >> 21) & 31, (prior >> 16) & 31, cpu)
+                        or _guard_stack_save(image, start, branch_pc, word, order)
+                        for word in words[offset + 1:]):
                     guard, bound = previous + offset * 4, prior
                     break
         index=(bound>>21)&31;condition=(bound>>16)&31;count=bound&0xffff
         dest=(jump>>21)&31;base=(hi>>16)&31;scaled=(scale>>11)&31
         if bound>>26!=11 or not 0<count<=MAX_ENTRIES or not index or not condition or condition==index:continue
         if branch>>26 not in (4,20) or {(branch>>21)&31,(branch>>16)&31}!={0,condition}:continue
-        if not _guard_slot(delay, index, condition):continue
+        if not _guard_slot(delay, index, condition, cpu):continue
         if scale>>26 or scale&63 or (scale>>6)&31!=2 or (scale>>16)&31!=index or (scale>>21)&31:continue
         if hi>>26!=15 or not base or not scaled or base==scaled:continue
         if add>>26 or add&63!=33 or (add>>11)&31!=base or {(add>>21)&31,(add>>16)&31}!={base,scaled}:continue
@@ -236,10 +347,17 @@ def jump_table(image,start,end,vram,at,order,ranges=(),mappings=(),*,reader=None
         address=(((hi&0xffff)<<16)+signed(load))&0xffffffff
         break
     else:
-        saved = _stack_index_guard(image, start, at, order)
+        prescaled = (_prechecked_guard(image, start, end, at, order, vram)
+                     or _prescaled_guard(image, start, end, at, order, vram))
+        saved = _stack_index_guard(image, start, at, order) if prescaled is None else None
+        if prescaled is not None:
+            guard, branch, count, address = prescaled
+            saved = prescaled
+            direct = prescaled
         if saved is not None:
-            stack_guard = True
-            guard, branch, count, address = saved
+            if prescaled is None:
+                stack_guard = True
+                guard, branch, count, address = saved
         else:
             direct = _address_pair_guard(image, start, at, order)
             if direct is not None:
@@ -292,11 +410,17 @@ def jump_table(image,start,end,vram,at,order,ranges=(),mappings=(),*,reader=None
         if targets := destinations(image[offset:offset+count*4]):
             valid.append((offset,verified,targets))
     if not valid:
-        aliases = [r for r in ranges if r.get('target_prefix')==vram&0xe0000000
-                   and (r.get('boot_copy') or uses_ido_guard and r.get('code_delta')==vram-start)]
+        scoped = [r for r in ranges if r.get('scoped_copy') and r.get('target_prefix')==vram&0xe0000000
+                  and r.get('code_delta')==vram-start and r['vram'] <= address
+                  and address+count*4 <= r['vram']+r['rom_end']-r['rom_start']]
+        # A verified overlay replaces the initial boot copy at the same address. Only the record belonging to
+        # this code mapping may decide its table; sibling overlays and the older boot contents are not concurrent.
+        aliases = scoped or [r for r in ranges if r.get('target_prefix')==vram&0xe0000000
+                             and (r.get('boot_copy') or uses_ido_guard and r.get('code_delta')==vram-start)]
         choices,error = locations(address,count*4,image,aliases)
         if error:return {**result,'reason':error}
-        resident = [r for r in aliases if r.get('boot_copy') and r['vram']-r['rom_start']==vram-start]
+        resident = [r for r in aliases if (r.get('boot_copy') or r.get('scoped_copy'))
+                    and r['vram']-r['rom_start']==vram-start]
         absolute, _ = locations(address, count*4, image, resident)
         for offset,verified in choices:
             data = image[offset:offset+count*4]
@@ -346,26 +470,31 @@ def _stack_index_guard(image, start, at, order):
 
 def _address_pair_guard(image, start, at, order):
     """The guarded index and a LUI/addiu address pair meet in a separate result register."""
-    if at-start < 32:
-        return None
-    bound, branch, delay, scale, hi, low, add, load, jump, slot = (
-        int.from_bytes(image[p:p+4], order) for p in range(at-32, at+8, 4))
-    index, cond = (bound >> 21) & 31, (bound >> 16) & 31
-    count = bound & 0xffff
-    scaled, base = (scale >> 11) & 31, (hi >> 16) & 31
-    result, dest = (add >> 11) & 31, (jump >> 21) & 31
-    if (bound >> 26 != 11 or not index or not cond or index == cond or not 0 < count <= MAX_ENTRIES
-            or branch >> 26 != 4 or (branch >> 21) & 31 != cond or (branch >> 16) & 31
-            or delay or slot or scale >> 26 or scale & 63 or (scale >> 6) & 31 != 2
-            or (scale >> 16) & 31 != index or (scale >> 21) & 31 or not scaled
-            or hi >> 26 != 15 or not base or base == scaled
-            or low >> 26 != 9 or (low >> 21) & 31 != base or (low >> 16) & 31 != base
-            or add >> 26 or add & 63 != 33 or not result
-            or {(add >> 21) & 31, (add >> 16) & 31} != {base, scaled}
-            or load >> 26 != 35 or (load >> 21) & 31 != result or (load >> 16) & 31 != dest
-            or jump & 0xfc1fffff != 8 or not dest):
-        return None
-    return at-32, branch, count, (((hi & 0xffff) << 16) + signed(low) + signed(load)) & 0xffffffff
+    for scheduled in (False, True):
+        distance = 28 if scheduled else 32
+        if at-start < distance:
+            continue
+        words = [int.from_bytes(image[p:p+4], order) for p in range(at-distance, at+8, 4)]
+        if not scheduled and words.pop(2):  # the unscheduled guard has an empty delay slot
+            continue
+        bound, branch, scale, hi, low, add, load, jump, slot = words
+        index, cond = (bound >> 21) & 31, (bound >> 16) & 31
+        count = bound & 0xffff
+        scaled, base = (scale >> 11) & 31, (hi >> 16) & 31
+        result, dest = (add >> 11) & 31, (jump >> 21) & 31
+        if (bound >> 26 != 11 or not index or not cond or index == cond or not 0 < count <= MAX_ENTRIES
+                or branch >> 26 != 4 or (branch >> 21) & 31 != cond or (branch >> 16) & 31
+                or slot or scale >> 26 or scale & 63 or (scale >> 6) & 31 != 2
+                or (scale >> 16) & 31 != index or (scale >> 21) & 31 or not scaled
+                or hi >> 26 != 15 or not base or base == scaled
+                or low >> 26 != 9 or (low >> 21) & 31 != base or (low >> 16) & 31 != base
+                or add >> 26 or add & 63 != 33 or not result
+                or {(add >> 21) & 31, (add >> 16) & 31} != {base, scaled}
+                or load >> 26 != 35 or (load >> 21) & 31 != result or (load >> 16) & 31 != dest
+                or jump & 0xfc1fffff != 8 or not dest):
+            continue
+        return at-distance, branch, count, (((hi & 0xffff) << 16) + signed(low) + signed(load)) & 0xffffffff
+    return None
 
 
 def calls(image,functions,order,*,full_scan=False,check=lambda:None,progress=lambda _:None,checkpoint=None):
@@ -388,18 +517,50 @@ def calls(image,functions,order,*,full_scan=False,check=lambda:None,progress=lam
     return results,limited
 
 
+def _consumer_index(traced,check):
+    """Index call loads without losing trace order or weakening mapping evidence."""
+    exact=defaultdict(list);indexed=defaultdict(list)
+    for i,call in enumerate(traced):
+        if not i % 128:check()
+        base,terms=call['load_address']
+        if not terms:
+            exact[base].append(i)
+        elif len(terms)==1:
+            stride=next(iter(terms.values()))
+            if stride and 4<=stride<=256 and stride%4==0:
+                indexed[(stride,base%stride)].append((base,i))
+    for entries in indexed.values():entries.sort()
+    return exact,indexed
+
+
+def _possible_consumers(cells,exact,indexed,strides):
+    matches=set()
+    for cell,_ in cells:
+        matches.update(exact.get(cell,()))
+        for stride in strides:
+            entries=indexed.get((stride,cell%stride),())
+            lo=bisect_left(entries,(cell-stride*255,-1))
+            hi=bisect_right(entries,(cell,float('inf')))
+            matches.update(i for _,i in entries[lo:hi])
+    return sorted(matches)
+
+
 def consumers(image,functions,rows,order,ranges,mappings,unresolved=None,*,check=lambda:None,
               full_scan=False,progress=lambda _:None,checkpoint=None):
+    from .audit_spool import editable
     traced,limited=(calls(image,functions,order,full_scan=True,check=check,progress=progress,checkpoint=checkpoint)
                     if full_scan else calls(image,functions,order))
+    exact,indexed=_consumer_index(traced,check)
+    strides=sorted({stride for stride,_ in indexed})
     linked=set()
-    for row in rows:
+    for row in editable(rows):
         check()
         found=[]
         for ref in row['pointer_references']:
             cells={(s['vram']+ref['rom_offset']-s['rom_start'],True) for s in ranges if s['rom_start']<=ref['rom_offset']<s['rom_end']}
             if not cells:cells={(ref['rom_offset']+m,False) for m in mappings}
-            for call in traced:
+            for index in _possible_consumers(cells,exact,indexed,strides):
+                call=traced[index]
                 base,terms=call['load_address']
                 for cell,verified in cells:
                     stride=next(iter(terms.values())) if len(terms)==1 else None

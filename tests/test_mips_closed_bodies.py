@@ -13,6 +13,19 @@ RETURN=0x03e00008
 def image(words,big=True):return b''.join(w.to_bytes(4,'big' if big else 'little') for w in words)
 
 
+def test_called_body_can_initialize_a_proven_global_before_its_frame():
+    words = [0x3c018001, 0xac200100, FRAME, 0xafbf0014, 0x8fbf0014, RETURN, POP]
+    data = image(words)
+    assert called_extent(data, 0, len(data), BASE) is None
+    assert called_extent(data, 0, len(data), BASE, max_lead=16, global_store_lead=True) == len(data)
+    # A caller-provided pointer or a clobbered address is not a fixed global.
+    words[1] = 0xac800100
+    assert called_extent(image(words), 0, len(data), BASE, max_lead=16, global_store_lead=True) is None
+    words[1] = 0x8c210100
+    words.insert(2, 0xac200100)
+    assert called_extent(image(words), 0, len(words)*4, BASE, max_lead=16, global_store_lead=True) is None
+
+
 @pytest.mark.parametrize('platform',['n64','psx','ps2','psp'])
 def test_compiler_can_pop_immediately_before_return(platform):
     console=consoles.get(platform)
@@ -56,6 +69,26 @@ def test_branch_to_the_pre_return_pop_executes_the_full_epilogue():
     words=[FRAME,0xafbf0014,0x10800002,0,0x8fbf0014,POP,RETURN,0]
     data=image(words)
     assert called_extent(data,0,len(data),BASE)==len(data)
+
+
+@pytest.mark.parametrize('platform',['n64','psx','ps2','psp'])
+@pytest.mark.parametrize('move',[0x00601021,0x00001025])  # v0 = v1 or zero
+def test_return_value_can_be_scheduled_after_stack_restore(platform, move):
+    console=consoles.get(platform)
+    data=image([FRAME,0xafbf0014,0x24030001,0x8fbf0014,POP,move,RETURN,0],console.big_endian)
+    assert called_extent(data,0,len(data),BASE,big_endian=console.big_endian,cpu=console.cpu_variant)==len(data)
+
+
+@pytest.mark.parametrize('words',[
+    [FRAME,0xafbf0014,0x10800003,0,POP,0x00601021,RETURN,0],  # skip restore
+    [FRAME,0xafbf0014,0x10000001,POP,0x00601021,RETURN,0],  # restore in a delay slot
+    [FRAME,0xafbf0014,0x8fbf0014,POP,0x00601021,RETURN,POP],  # double restore
+    [FRAME,0xafbf0014,0x8fbf0014,POP,0x03a01021,RETURN,0],  # read restored sp
+    [FRAME,0xafbf0014,0x8fbf0014,POP,0x8fa20000,RETURN,0],  # load after restore
+])
+def test_separated_stack_restore_rejects_unsafe_epilogues(words):
+    data=image(words[:1]+[0x24030001]+words[1:])
+    assert called_extent(data,0,len(data),BASE) is None
 
 
 def test_a_leaf_cannot_have_a_transfer_inside_its_return_delay_slot():
@@ -130,3 +163,14 @@ def test_frame_pointer_body_can_pop_before_return(damage):
     if damage == 'delay_pop_twice': words[-1] = 0x27bd0020
     data = image(words)
     assert called_extent(data, 0, len(data), BASE) == (len(data) if damage is None else None)
+
+
+@pytest.mark.parametrize('platform',['n64','psx','ps2','psp'])
+def test_large_stack_frame_requires_a_matching_return(platform):
+    console=consoles.get(platform)
+    words=[0x27bddfe8,0xafbf2014,0x24020001,0x8fbf2014,RETURN,0x27bd2018]
+    data=image(words,console.big_endian)
+    assert called_extent(data,0,len(data),BASE,big_endian=console.big_endian,cpu=console.cpu_variant)==len(data)
+    words[-1]=0x27bd2010
+    data=image(words,console.big_endian)
+    assert called_extent(data,0,len(data),BASE,big_endian=console.big_endian,cpu=console.cpu_variant) is None

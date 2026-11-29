@@ -150,6 +150,67 @@ def test_search_continues_when_one_recovery_reveals_another(tmp_path, monkeypatc
     assert 'No further functions' in result['message']
 
 
+def test_changed_audit_review_cannot_publish_an_executed_body(tmp_path, monkeypatch):
+    from decompnet.app import code_audit_reviews
+    from decompnet.consoles.n64 import Nintendo64, code
+
+    net, pid = project(tmp_path)
+    path = tmp_path / 'game.yaml'
+    original = path.read_text()
+    body = (0x1010, 0x1020, 0x80001010)
+    evidence = iter([['current'], []])
+    monkeypatch.setattr(code_audit_reviews, 'execution_candidates', lambda *_: next(evidence))
+    monkeypatch.setattr(Nintendo64, 'executable_audit_bodies', lambda _self, _image, rows: [body] if rows else [])
+
+    def recover(self, config, image, log, known, **kwargs):
+        assert kwargs['executed_bodies'] == [body]
+        cfg = yaml.safe_load(config.read_text())
+        code.insert_segments(config, cfg, [body], len(image))
+        return [body]
+
+    monkeypatch.setattr(Nintendo64, 'missed_functions', recover)
+    with pytest.raises(NetworkError, match='audit evidence changed'):
+        net.find_missed_functions('game', log=lambda *_: None)
+    assert path.read_text() == original
+    assert net.project_store(pid).one('SELECT COUNT(*) n FROM functions WHERE project_id=?', pid)['n'] == 2
+
+
+def test_runtime_bank_shortens_its_old_data_mapping_in_the_project_catalog(tmp_path, monkeypatch):
+    from decompnet.consoles.n64 import Nintendo64, code
+
+    net, pid = project(tmp_path)
+    store = net.project_store(pid)
+    config = {'options': {'target_path': 'rom.z64'}, 'segments': [
+        {'name': 'main', 'type': 'code', 'start': 0x1000, 'vram': 0x80001000,
+         'subsegments': [[0x1000, 'c', 'main'], [0x1028, 'data']]}, [0x2000]]}
+    (tmp_path / 'game.yaml').write_text(yaml.safe_dump(config))
+    rom = bytearray(image())
+    for index, word in enumerate(LEAF):
+        rom[0x1030 + index * 4:0x1034 + index * 4] = word.to_bytes(4, 'big')
+    (tmp_path / 'rom.z64').write_bytes(rom)
+    with store.tx() as db:
+        cfg = json.loads(db.execute('SELECT config FROM projects WHERE id=?', (pid,)).fetchone()['config'])
+        cfg['segments'] = [vars(split.Segment('main', 0x1000, 0x2000, 0x80001000))]
+        db.execute('UPDATE projects SET config=? WHERE id=?', (json.dumps(cfg), pid))
+    body = (0x1030, 0x1040, 0x80021030)
+
+    def recover(self, path, image, log, known, **kwargs):
+        if body in known:
+            return []
+        cfg = yaml.safe_load(path.read_text())
+        code.insert_segments(path, cfg, [body], len(image), runtime_data={body})
+        return [body]
+
+    monkeypatch.setattr(Nintendo64, 'missed_functions', recover)
+    result = net.find_missed_functions('game', log=lambda *_: None)
+    assert [item['vram'] for item in result['added']] == [body[2]]
+    cfg = json.loads(store.one('SELECT config FROM projects WHERE id=?', pid)['config'])
+    assert any(s['rom_start'] == 0x1000 and s['rom_end'] == 0x1030 for s in cfg['segments'])
+    assert any(s['rom_start'] == 0x1030 and s['rom_end'] == 0x1040 and s['vram'] == body[2]
+               for s in cfg['segments'])
+    assert store.one("SELECT status FROM functions WHERE project_id=? AND name='a'", pid)['status'] == 'matched'
+
+
 def test_search_checks_cartridge_split_without_treating_appended_banks_as_code_parents(tmp_path, monkeypatch):
     from decompnet.consoles.n64 import Nintendo64
 
@@ -245,6 +306,25 @@ def test_many_recovered_bodies_do_not_accumulate_source_unit_suffixes():
     assert 'bank_001100' in names and 'bank_0023B0' in names
 
 
+def test_recovered_boot_body_keeps_surrounding_handwritten_assembly():
+    from decompnet.consoles.n64.code import _cut_inside
+
+    cfg = {'segments': [{'name': 'entry', 'type': 'code', 'start': 0x1000, 'vram': 0x80000400,
+                         'subsegments': [[0x1000, 'hasm']]}, [0x1050]]}
+    assert _cut_inside(cfg, [(0x100c, 0x103c, 0x8000040c)])
+    assert [(s[0], s[1]) for s in cfg['segments'][0]['subsegments']] == [
+        (0x1000, 'hasm'), (0x100c, 'c'), (0x103c, 'hasm')]
+
+
+def test_boot_body_with_the_wrong_mapping_is_not_split():
+    from decompnet.consoles.n64.code import _cut_inside
+
+    cfg = {'segments': [{'name': 'entry', 'type': 'code', 'start': 0x1000, 'vram': 0x80000400,
+                         'subsegments': [[0x1000, 'hasm']]}, [0x1050]]}
+    assert not _cut_inside(cfg, [(0x100c, 0x103c, 0x8001040c)])
+    assert cfg['segments'][0]['subsegments'] == [[0x1000, 'hasm']]
+
+
 @pytest.mark.parametrize('raw', [[0x1020, 'bin', 'raw'], [0x1020, 'bin']])
 @pytest.mark.parametrize('start', [0x1020, 0x1030])
 def test_raw_child_recovery_keeps_the_parent_and_surrounding_data(tmp_path, monkeypatch, raw, start):
@@ -335,6 +415,35 @@ def test_search_anchors_existing_entries_if_a_new_cut_would_hide_them(tmp_path, 
     monkeypatch.setattr(runtime_staging, 'verify', verify)
     assert missed_functions(config, bytes(0x1100), log=lambda *_: None, known_functions=known) == [body]
     assert yaml.safe_load(config.read_text()) == accepted[-1]
+
+
+@pytest.mark.parametrize(('caller', 'accepted'), [('same', True), ('absent', False), ('other', False)])
+def test_called_body_in_rodata_is_staged_without_replacing_surrounding_data(tmp_path, monkeypatch, caller, accepted):
+    from decompnet.consoles.n64 import code, emulator
+
+    cfg = {'segments': [{'name': 'bank', 'type': 'code', 'start': 0x1000, 'vram': 0x80001000,
+                         'subsegments': [[0x1000, 'c', 'bank'], [0x1020, 'rodata', 'constants'],
+                                         [0x1080, 'c', 'later']]}, [0x1100]]}
+    config = tmp_path / 'game.yaml'
+    config.write_text(yaml.safe_dump(cfg))
+    body = (0x1030, 0x1040, 0x80001030)
+    known = [(0x1000, 0x1010, 0x80001000), (0x1080, 0x1090, 0x80001080)]
+    if caller == 'other':
+        known[0] = (0x1000, 0x1010, 0x80011000)
+    rom = bytearray(0x1100)
+    if caller != 'absent':
+        rom[0x1000:0x1004] = (0x0c00040c).to_bytes(4, 'big')  # jal 0x80001030
+    monkeypatch.setattr(code, 'complete_gaps', lambda *a, **kw: [body])
+    monkeypatch.setattr(code, '_bodies_inside_code', lambda *a: [])
+    monkeypatch.setattr(emulator, 'installed', lambda: None)
+    result = missed_functions(config, bytes(rom), log=lambda *_: None, known_functions=known)
+    assert result == ([body] if accepted else [])
+    subs = yaml.safe_load(config.read_text())['segments'][0]['subsegments']
+    if accepted:
+        assert [(s[0], s[1]) for s in subs] == [(0x1000, 'c'), (0x1020, 'rodata'),
+                                                 (0x1030, 'c'), (0x1040, 'rodata'), (0x1080, 'c')]
+    else:
+        assert subs == cfg['segments'][0]['subsegments']
 
 
 def test_import_segment_in_a_raw_child_stays_inside_its_existing_parent(tmp_path):
@@ -431,6 +540,118 @@ def test_runtime_scoped_candidates_require_a_verified_staged_split(tmp_path, mon
         assert net.project_store(pid).one("SELECT status FROM functions WHERE name='a'")['status'] == 'matched'
     else:
         assert actual['type'] == 'bin'
+
+
+@pytest.mark.parametrize('accepted', [True, False])
+def test_observed_overlapping_bank_is_staged_in_its_own_scope(tmp_path, monkeypatch, accepted):
+    from decompnet.consoles.n64 import code, emulator, loaded_code, loader_code, runtime_staging
+
+    config = tmp_path / 'game.yaml'
+    original = yaml.safe_dump(splat_config())
+    config.write_text(original)
+    rom = image()
+    (tmp_path / 'rom.z64').write_bytes(rom)
+    monkeypatch.setattr(code, 'complete_gaps', lambda *a, **kw: [])
+    monkeypatch.setattr(code, '_bodies_inside_code', lambda *a, **kw: [])
+    monkeypatch.setattr(emulator, 'installed', lambda: tmp_path)
+    monkeypatch.setattr(loaded_code, 'moved_banks', lambda *a, **kw: [])
+    bank = (0x1010, 0x1020, 0x80001000)
+    monkeypatch.setattr(loaded_code, 'find', lambda *a, **kw: {'segments': [], 'overlap_segments': [bank]})
+    monkeypatch.setattr(loader_code, 'complete', lambda rom, established, banks, *a, **kw: established + banks)
+    monkeypatch.setattr(runtime_staging, 'verify', lambda *a, **kw: accepted)
+    known = [(0x1000, 0x1010, 0x80001000), (0x1020, 0x1028, 0x80001020)]
+    result = missed_functions(config, rom, log=lambda *_: None, known_functions=known)
+    if accepted:
+        assert result == [bank]
+        segments = yaml.safe_load(config.read_text())['segments']
+        recovered = next(s for s in segments if isinstance(s, dict) and s.get('start') == bank[0])
+        assert recovered['exclusive_ram_id'] == 'runtime_overlap_00001010'
+        existing = next(s for s in segments if isinstance(s, dict) and s.get('start') == 0x1000)
+        assert existing['exclusive_ram_id'] == recovered['exclusive_ram_id']
+    else:
+        assert result == []
+        assert config.read_text() == original
+
+
+def test_executed_body_and_enclosing_observation_can_share_a_scope(tmp_path, monkeypatch):
+    from decompnet.consoles.n64 import code, emulator, loaded_code, loader_code
+
+    config = tmp_path / 'game.yaml'
+    config.write_text(yaml.safe_dump(splat_config()))
+    rom = image()
+    (tmp_path / 'rom.z64').write_bytes(rom)
+    body = (0x1038, 0x1048, 0x80001008)
+    bank = (0x1030, 0x1050, 0x80001000)
+    known = [(0x1000, 0x1010, 0x80001000), (0x1020, 0x1028, 0x80001020)]
+    monkeypatch.setattr(code, 'complete_gaps', lambda *a, **kw: [])
+    monkeypatch.setattr(code, '_bodies_inside_code', lambda *a, **kw: [])
+    monkeypatch.setattr(emulator, 'installed', lambda: tmp_path)
+    monkeypatch.setattr(loaded_code, 'moved_banks', lambda *a, **kw: [])
+    monkeypatch.setattr(loaded_code, 'find', lambda *a, **kw: {'segments': [], 'overlap_segments': [bank]})
+    monkeypatch.setattr(loader_code, 'complete', lambda rom, established, banks, *a, **kw: established)
+    assert missed_functions(config, rom, log=lambda *_: None, known_functions=known, executed_bodies=[body]) == [body]
+
+
+def test_executed_body_inside_a_code_segment_is_staged_without_replacing_existing_functions(tmp_path, monkeypatch):
+    from decompnet.consoles.n64 import code, emulator
+
+    cfg = splat_config()
+    cfg['segments'] = [s for s in cfg['segments'] if not isinstance(s, dict) or s.get('start') != 0x1010]
+    config = tmp_path / 'game.yaml'
+    config.write_text(yaml.safe_dump(cfg))
+    known = [(0x1000, 0x1010, 0x80001000), (0x1020, 0x1028, 0x80001020)]
+    body = (0x1010, 0x1020, 0x80001010)
+    monkeypatch.setattr(code, 'complete_gaps', lambda *a, **kw: [])
+    monkeypatch.setattr(code, '_bodies_inside_code', lambda *a, **kw: [])
+    monkeypatch.setattr(emulator, 'installed', lambda: None)
+    assert missed_functions(config, image(), log=lambda *_: None, known_functions=known, executed_bodies=[body]) == [body]
+
+
+@pytest.mark.parametrize('setting', [{'bss_size': 0x20}, {'symbol_name_format': 'custom_$VRAM'}])
+def test_runtime_overlap_keeps_existing_layout_and_custom_names(tmp_path, monkeypatch, setting):
+    from decompnet.consoles.n64 import code, emulator, loaded_code, loader_code
+
+    cfg = splat_config()
+    cfg['segments'][1].update(setting)
+    config = tmp_path / 'game.yaml'
+    original = yaml.safe_dump(cfg)
+    config.write_text(original)
+    rom = image()
+    (tmp_path / 'rom.z64').write_bytes(rom)
+    monkeypatch.setattr(code, 'complete_gaps', lambda *a, **kw: [])
+    monkeypatch.setattr(code, '_bodies_inside_code', lambda *a, **kw: [])
+    monkeypatch.setattr(emulator, 'installed', lambda: tmp_path)
+    monkeypatch.setattr(loaded_code, 'moved_banks', lambda *a, **kw: [])
+    bank = (0x1010, 0x1020, 0x80001000)
+    monkeypatch.setattr(loaded_code, 'find', lambda *a, **kw: {'segments': [], 'overlap_segments': [bank]})
+    monkeypatch.setattr(loader_code, 'complete', lambda rom, established, banks, *a, **kw: established + banks)
+    known = [(0x1000, 0x1010, 0x80001000), (0x1020, 0x1028, 0x80001020)]
+    assert missed_functions(config, rom, log=lambda *_: None, known_functions=known) == []
+    assert config.read_text() == original
+
+
+def test_connected_observed_banks_share_one_scope_and_conflicting_scopes_are_deferred():
+    from decompnet.consoles.n64.code import _observed_overlap_scopes
+
+    banks = [(0x2000, 0x2040, 0x80001000), (0x3000, 0x3040, 0x80001030)]
+    known = [split.Segment('old', 0x1000, 0x1040, 0x80001060)]
+    cfg = {'segments': [{'name': 'old', 'start': 0x1000, 'type': 'code'}]}
+    scopes, existing = _observed_overlap_scopes(banks, [banks[0]], known, cfg)
+    assert scopes[banks[0]] == scopes[banks[1]] == existing[0x1000]
+    known.append(split.Segment('other', 0x4000, 0x4040, 0x80001020, 'other_scope'))
+    known[0].exclusive_ram_id = 'old_scope'
+    scopes, existing = _observed_overlap_scopes(banks, [banks[0]], known, cfg)
+    assert not scopes and not existing
+
+
+def test_disjoint_observed_fragments_connected_by_an_existing_bank_share_its_scope():
+    from decompnet.consoles.n64.code import _observed_overlap_scopes
+
+    banks = [(0x2000, 0x2040, 0x80001000), (0x3000, 0x3040, 0x80001080)]
+    known = [split.Segment('old', 0x1000, 0x10c0, 0x80001000)]
+    cfg = {'segments': [{'name': 'old', 'start': 0x1000, 'type': 'code'}]}
+    scopes, existing = _observed_overlap_scopes(banks, banks, known, cfg)
+    assert scopes[banks[0]] == scopes[banks[1]] == existing[0x1000]
 
 
 def test_static_discovery_in_a_scoped_bank_keeps_its_scope(tmp_path, monkeypatch):
@@ -638,6 +859,27 @@ def test_a_concurrent_function_change_rolls_back_only_our_config(tmp_path, monke
     assert not net.project_store(pid).one("SELECT 1 FROM functions WHERE name='func_80001010'")
 
 
+def test_concurrent_status_and_source_updates_survive_the_search(tmp_path, monkeypatch):
+    from decompnet.consoles.n64 import emulator, runtime_staging
+
+    net, pid = project(tmp_path)
+    monkeypatch.setattr(emulator, 'installed', lambda: None)
+
+    def verify(*args, **kwargs):
+        with net.project_store(pid).tx() as db:
+            db.execute("UPDATE functions SET status='asm' WHERE name='a'")
+            db.execute("UPDATE functions SET status='matched', matched_source='new work' WHERE name='b'")
+        return True
+
+    monkeypatch.setattr(runtime_staging, 'verify', verify)
+    result = net.find_missed_functions('game', log=lambda *_: None)
+    assert len(result['added']) == 1
+    store = net.project_store(pid)
+    assert store.one("SELECT status FROM functions WHERE name='a'")['status'] == 'asm'
+    row = store.one("SELECT status,matched_source FROM functions WHERE name='b'")
+    assert (row['status'], row['matched_source']) == ('matched', 'new work')
+
+
 def test_a_concurrent_symbol_change_is_not_overwritten(tmp_path, monkeypatch):
     from decompnet.consoles.n64 import emulator, runtime_staging
 
@@ -791,6 +1033,30 @@ def test_existing_project_gains_every_entry_of_a_runtime_verified_trap_table(tmp
     assert b''.join(row['target'] for row in rows) == table
     assert store.one("SELECT status FROM functions WHERE name='a'")['status'] == 'matched'
     assert len([r for r in split.code_ranges(tmp_path / 'game.yaml') if 0x1200 <= r[0] < 0x1200 + len(table)]) == 12
+
+
+def test_existing_project_recovers_called_code_from_a_runtime_observed_range(tmp_path, monkeypatch):
+    from decompnet.consoles.n64 import emulator, loaded_code
+
+    net, pid = project(tmp_path)
+    rom = bytearray(image())
+    address = 0x80201000
+    caller = [0x0c000000 | ((address >> 2) & 0x03ffffff), 0, 0x03e00008, 0]
+    body = [0x27bdffe8, 0xafbf0014, 0x24020007, 0x8fbf0014, 0x03e00008, 0x27bd0018]
+    for index, word in enumerate(caller):
+        rom[0x1000+index*4:0x1004+index*4] = word.to_bytes(4, 'big')
+    for index, word in enumerate(body):
+        rom[0x1200+index*4:0x1204+index*4] = word.to_bytes(4, 'big')
+    (tmp_path/'rom.z64').write_bytes(rom)
+    with net.project_store(pid).tx() as db:
+        db.execute("UPDATE functions SET target=? WHERE project_id=? AND name='a'", (bytes(rom[0x1000:0x1010]), pid))
+    monkeypatch.setattr(emulator, 'installed', lambda: tmp_path)
+    monkeypatch.setattr(loaded_code, 'find', lambda *a, **kw: {'segments': [(0x1200, 0x1218, address)]})
+    result = net.find_missed_functions('game', log=lambda *_: None)
+    assert any(row['vram'] == address and row['size'] == 24 for row in result['added'])
+    row = net.project_store(pid).one('SELECT target FROM functions WHERE project_id=? AND vram=?', pid, address)
+    assert row['target'] == bytes(rom[0x1200:0x1218])
+    assert net.project_store(pid).one("SELECT status FROM functions WHERE name='a'")['status'] == 'matched'
 
 
 def test_existing_project_does_not_run_a_different_image(tmp_path, monkeypatch):

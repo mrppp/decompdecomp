@@ -1,4 +1,6 @@
 """Whole loader-bank recovery needs a closed body and independent CPU-code evidence."""
+import hashlib
+
 import pytest
 
 from decompnet.consoles.n64.loader_code import complete
@@ -24,6 +26,13 @@ def test_direct_leaf_and_adjacent_quiet_frame_are_found_in_entire_bank():
     assert complete(image,[],banks,taken)==[(0x4000,0x4010,BASE),(0x4010,0x4028,BASE+16)]
 
 
+def test_called_prefix_wins_over_an_unreferenced_inner_frame():
+    frame = [0x27bdffe8, 0xafbf0014, jal(BASE+0x80), 0, 0x8fbf0014, 0x03e00008, 0x27bd0018]
+    words = [0x24020001, 0x24030002] + frame + [0]*(32-9) + LEAF
+    image, taken, banks = setup(words, [BASE])
+    assert (0x4000, 0x4024, BASE) in complete(image, [], banks, taken)
+
+
 def test_directly_called_trapping_stack_frame_is_recovered_as_a_complete_body():
     # ADDI, unlike ADDIU, traps on overflow; it is real assembly rather than a C frame.
     body=[0x23bdfff8,0xafbf0000,0x8fbf0000,0x03e00008,0x23bd0008]
@@ -31,6 +40,35 @@ def test_directly_called_trapping_stack_frame_is_recovered_as_a_complete_body():
     assert complete(image,[],banks,taken)==[(0x4000,0x4014,BASE)]
     image,taken,banks=setup(body)
     assert complete(image,[],banks,taken)==[]
+
+
+def test_called_linked_sdk_assembly_needs_the_exact_image_body_and_boundary(monkeypatch):
+    from decompnet.consoles.n64 import sdk_linked
+
+    body=[0x40026000,0x03e00008,0]  # mfc0 v0, status; jr ra; nop
+    image,taken,banks=setup(body,[BASE])
+    code=image[0x4000:0x400c]
+    fingerprint=hashlib.sha256(code).hexdigest()
+    image_hash=hashlib.sha1(image).hexdigest()
+    monkeypatch.setattr(sdk_linked, '_LIBULTRA', {
+        image_hash: {fingerprint: ('sdk', len(code), False, 'os/test.s')},
+    })
+    assert complete(image,[],banks,taken)==[(0x4000,0x400c,BASE)]
+    changed=bytearray(image);changed[0x2000]=1
+    assert complete(bytes(changed),[],banks,taken)==[]  # different image
+    changed=bytearray(image);changed[0x4003]^=1
+    monkeypatch.setitem(sdk_linked._LIBULTRA,hashlib.sha1(changed).hexdigest(),sdk_linked._LIBULTRA[image_hash])
+    assert complete(bytes(changed),[],banks,taken)==[]  # different body
+    assert complete(image,[],[(0x4000,0x4008,BASE)],taken)==[]  # truncated gap
+    image,taken,banks=setup(body)  # a fingerprint alone cannot choose an entry
+    monkeypatch.setitem(sdk_linked._LIBULTRA,hashlib.sha1(image).hexdigest(),sdk_linked._LIBULTRA[image_hash])
+    assert complete(image,[],banks,taken)==[]
+    image,taken,banks=setup(body,[BASE,BASE+4])  # a separate entry cannot be swallowed
+    monkeypatch.setitem(sdk_linked._LIBULTRA,hashlib.sha1(image).hexdigest(),sdk_linked._LIBULTRA[image_hash])
+    assert (0x4000,0x400c,BASE) not in complete(image,[],banks,taken)
+    image,taken,banks=setup(body,[BASE])
+    monkeypatch.setitem(sdk_linked._LIBULTRA,image_hash,{fingerprint: ('sdk', len(code), True, 'os/test.c')})
+    assert complete(image,[],banks,taken)==[]  # C-library fingerprints do not authorize assembly
 
 
 def test_trapping_frame_needs_a_balanced_return_and_no_external_interior_entry():
@@ -77,6 +115,24 @@ def test_quiet_frame_calls_an_independently_known_callee_and_preserves_ra():
     words=[0x27bdffe8,0xafbf0014,jal(0x80001000),0,0x8fbf0014,0x03e00008,0x27bd0018]
     image,taken,banks=setup(words,[0x80001000])
     assert complete(image,[],banks,taken)==[(0x4000,0x401c,BASE)]
+
+
+def test_quiet_function_with_a_global_load_before_its_frame_is_recovered():
+    words=[0x03e00008,0,0x3c028010,0x8c420020,0x27bdffe8,0xafbf0014,
+           0x10400003,0,jal(0x80001000),0,0x8fbf0014,0x03e00008,0x27bd0018]
+    image,taken,banks=setup(words)
+    assert (0x4008,0x4034,BASE+8) in complete(image,[],banks,taken)
+
+
+@pytest.mark.parametrize('damage',['no_boundary','wrong_base','no_saved_ra','interior_call'])
+def test_quiet_leading_load_requires_a_safe_boundary_and_independent_evidence(damage):
+    words=[0x03e00008,0,0x3c028010,0x8c420020,0x27bdffe8,0xafbf0014,
+           0x10400003,0,jal(0x80001000),0,0x8fbf0014,0x03e00008,0x27bd0018]
+    if damage=='no_boundary': words[0]=0
+    if damage=='wrong_base': words[3]=0x8c620020
+    if damage=='no_saved_ra': words[5]=0
+    image,taken,banks=setup(words,[BASE+16] if damage=='interior_call' else ())
+    assert (0x4008,0x4034,BASE+8) not in complete(image,[],banks,taken)
 
 
 @pytest.mark.parametrize('words',[FRAME,LEAF,[0x27bdffe8,0x03e00008,0x27bd0020,0]])

@@ -29,6 +29,15 @@ function setup(){
 (async()=>{
   {
     const t=setup();
+    vm.runInContext(fs.readFileSync(path.join(__dirname,'../src/decompnet/app/static/js/rom-textures.js'),'utf8'),t.context);
+    t.context.region={start:128,size:1024,detected_asset:{kind:'image',format:'i8',width:32,height:32,preview_settings:{format:'auto',source:'rom',offset:128}},annotation:{}};
+    const html=t.run('romAssetHTML(region)');
+    assert.ok(!html.includes('undefined'));
+    assert.equal(t.run('romTextureControlsHTML(region)'), '');
+    t.run('setupRomTextureControls(document.createElement(),region,()=>true)');
+  }
+  {
+    const t=setup();
     const html=t.run("romAssetHTML({start:128,size:96,detected_asset:{frames:2,palettes:1,preview_settings:{format:'ci4',width:32,height:16}}})");
     assert.match(html,/Detected CI4 texture bank/);
     assert.match(html,/32 × 16/);
@@ -60,6 +69,20 @@ function setup(){
     start.resolve({job:'one'});await tick();assert.equal(t.context.$('romStop').hidden,false);
     follow.resolve({});await promise;
     assert.equal(t.context.$('romReload').disabled,false);assert.equal(t.context.$('romStop').hidden,true);assert.equal(t.renders.length,1);
+  }
+  // A later-scene request acknowledges immediately and carries its script once.
+  {
+    const t=setup(),start=deferred(),follow=deferred();
+    t.context.$('romSceneSeconds').value='600';t.context.$('romSceneInput').value='600:START,608:';
+    t.context.reply=(url,opts)=>opts?.method==='POST' ? start.promise : Promise.resolve({available:true,size:20,regions:[]});
+    t.context.follow=()=>follow.promise;
+    const pending=t.run('scanRomExplorer(true)');await tick();
+    assert.equal(t.context.$('romSceneScan').disabled,true);
+    assert.equal(t.calls[0].options.body.scene.vis,36000);
+    assert.equal(t.calls[0].options.body.scene.inputs,'600:START,608:');
+    await t.run('scanRomExplorer(true)');assert.equal(t.calls.length,1);
+    start.resolve({job:'scene'});await tick();follow.resolve({});await pending;
+    assert.equal(t.context.$('romSceneScan').disabled,false);
   }
   // Every supported tab entry starts once, including when a saved map exists.
   // Completion and Stop do not trigger another automatic pass.

@@ -325,6 +325,24 @@ def test_safe_fixes_join_code_that_runs_on_into_the_next_piece(tmp_path,monkeypa
     assert net._function('after','game')['gone_mark'] is None and result['remaining']==0
 
 
+@pytest.mark.parametrize('branches_to_tail', [False, True])
+def test_safe_join_after_return_requires_a_branch_into_the_tail(tmp_path, monkeypatch, branches_to_tail):
+    first = 0x10400003 if branches_to_tail else STEP
+    net,_ = layout(tmp_path,monkeypatch,[('head',[first,NOP,JR_RA,NOP],'open'),
+                                       ('tail',[STEP,JR_RA,NOP],'open')])
+    proj = net.project_row('game')
+    plan = repair._preview(net,proj,net._function('tail','game'),'join_previous')
+    assert bool(repair._safe(net,proj,net.console(proj),plan,set())) == branches_to_tail
+
+
+def test_safe_fix_does_not_join_data_after_a_closed_return(tmp_path, monkeypatch):
+    net,_ = layout(tmp_path,monkeypatch,[('closed',[STEP,JR_RA,NOP],'asm'),
+                                       ('data',[0x80146810,0x80400000],'open')])
+    assert not repair.apply_safe(net,'game')['fixed']
+    assert net._function('closed','game')['size'] == 12
+    assert net._function('data','game')['gone_mark'] is None
+
+
 @pytest.mark.parametrize('case',['call that never returns','own stack frame','called directly','matched','claimed','set aside by you'])
 def test_safe_fixes_never_absorb_a_separate_function(tmp_path,monkeypatch,case):
     first=[jal(BASE+0x100),NOP] if case=='call that never returns' else [STEP]
@@ -735,3 +753,36 @@ def test_a_call_in_archived_padding_does_not_keep_pieces_apart(tmp_path,monkeypa
             db.execute("UPDATE functions SET meta=? WHERE name='filler'",(json.dumps({'gone':True,'boundary_classification':'padding'}),))
     fixed=[(f['flagged'],f['action']) for f in repair.apply_safe(net,'game')['fixed']]
     assert (('start','join_previous') in fixed)==archived
+
+
+@pytest.mark.parametrize('big_endian', [False, True])
+def test_stored_pointer_filter_preserves_exact_aligned_lookup(monkeypatch, big_endian):
+    from decompnet.app.boundary_repairs import _pointed_at, _Stored
+
+    order = 'big' if big_endian else 'little'
+    image = b''.join(value.to_bytes(4, order) for value in (0x80001234, 0x12345678, 0x8000abcd)) + b'\x80'
+    monkeypatch.setattr(_Stored, '_FILTER_AFTER', 1)
+    monkeypatch.setattr(_Stored, '_FILTER_MIN_IMAGE', 0)
+    stored = _Stored(image, big_endian)
+    assert 0x80001234 in stored
+    for value in (0x12345678, 0x8000abcd, 0x00123456, 0x80001235):
+        assert (value in stored) == _pointed_at(image, big_endian, value)
+    assert stored.filter is not None
+    # A filter collision must still use the exact, aligned image lookup.
+    monkeypatch.setattr(_Stored, '_slot', classmethod(lambda cls, value: 0))
+    collision = _Stored(image, big_endian)
+    collision._build_filter()
+    assert 0x80001234 in collision and 0x80001235 not in collision
+
+
+def test_stored_pointer_filter_can_cancel_building():
+    from decompnet.app.boundary_repairs import _Stored
+
+    def stop():
+        raise RuntimeError('stopped')
+
+    stored = _Stored(bytes(256), True, stop)
+    with pytest.raises(RuntimeError, match='stopped'):
+        stored._build_filter()
+    assert stored.filter is None
+

@@ -66,6 +66,60 @@ def test_runtime_location_requires_unique_prefix_and_entire_closed_body():
     assert located(bytes(rom), [candidate], [bytes(ram)]) == []
 
 
+def test_recoverable_audit_body_needs_execution_direct_call_and_closed_extent():
+    from decompnet.consoles.n64.runtime_scoped import executed_bodies
+
+    body = words(0x27bdfff0, *[0x24020000 + i for i in range(13)], 0x03e00008, 0x27bd0010)
+    image = bytes(0x1000) + body + bytes(0x100)
+    location = {'vram': 0x80002000, 'executed': True, 'direct_call_site': 0x80003000,
+                'execution_retrace': 100, 'snapshots': 1}
+    candidate = {'rom_offset': 0x1000, 'extent_bytes': len(body), 'direct_flow_closed': True,
+                 'runtime_locations': [location]}
+    assert executed_bodies(image, [candidate]) == [(0x1000, 0x1040, 0x80002000)]
+    assert not executed_bodies(image, [{**candidate, 'runtime_locations': [{**location, 'executed': False}]}])
+    assert not executed_bodies(image, [{**candidate, 'runtime_locations': [{k: v for k, v in location.items()
+                                                                           if k != 'direct_call_site'}]}])
+    assert not executed_bodies(image, [{**candidate, 'direct_flow_closed': False}])
+    assert not executed_bodies(image + body, [candidate])
+    assert not executed_bodies(image, [{**candidate, 'runtime_locations': [location, {**location, 'vram': 0x80004000}]}])
+    indirect = {k: v for k, v in location.items() if k != 'direct_call_site'}
+    indirect['indirect_call_site'] = 0x80003000
+    assert executed_bodies(image, [{**candidate, 'runtime_locations': [indirect]}]) == [(0x1000, 0x1040, 0x80002000)]
+
+
+def test_executed_leaf_requires_call_evidence_and_a_complete_leaf_body():
+    from decompnet.consoles.n64.runtime_scoped import executed_bodies
+
+    body = words(*[0x24020001 + i for i in range(14)], 0x03e00008, 0)
+    image = bytes(0x1000) + body + bytes(0x100)
+    location = {'vram': 0x80002000, 'executed': True, 'direct_call_site': 0x80003000,
+                'execution_retrace': 100}
+    candidate = {'rom_offset': 0x1000, 'extent_bytes': len(body), 'direct_flow_closed': True,
+                 'runtime_locations': [location]}
+    assert executed_bodies(image, [candidate]) == [(0x1000, 0x1040, 0x80002000)]
+    assert not executed_bodies(image, [{**candidate, 'runtime_locations': [{**location, 'executed': False}]}])
+    assert not executed_bodies(image, [{**candidate, 'runtime_locations': [{k: v for k, v in location.items()
+                                                                           if k != 'direct_call_site'}]}])
+    assert not executed_bodies(image + body, [candidate])
+    nonleaf = image[:0x1000] + words(0x0c000c00) + image[0x1004:]
+    assert not executed_bodies(nonleaf, [candidate])
+
+
+def test_indirect_call_requires_jalr_register_and_unmodified_delay_slot():
+    from decompnet.consoles.n64.runtime_scoped import _indirect_call_site
+
+    ram = bytearray(0x1000)
+    ram[0x300:0x308] = words(0x0040f809, 0)  # jalr $v0; nop
+    regs = [0] * 32
+    regs[2] = 0xffffffff80000200
+    assert _indirect_call_site(ram, 0x80000308, 0x80000200, regs) == 0x80000300
+    regs[2] = 0x80000204
+    assert _indirect_call_site(ram, 0x80000308, 0x80000200, regs) is None
+    regs[2] = 0x80000200
+    ram[0x304:0x308] = words(0x24420004)
+    assert _indirect_call_site(ram, 0x80000308, 0x80000200, regs) is None
+
+
 def test_observed_execution_requires_breakpoint_capture_of_the_exact_body(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
@@ -221,6 +275,25 @@ def test_a_static_body_inherits_only_an_unambiguous_overlay_scope():
     assert inherited_scope(body, segments) == 'slot'
     segments[1].exclusive_ram_id = 'other'
     assert inherited_scope(body, segments) == ''
+
+
+def test_runtime_bank_scope_requires_observation_and_a_gap_past_an_overlay():
+    from decompnet.consoles.n64.runtime_scoped import separate_runtime_scope
+    from decompnet.rom.split import Segment
+
+    segments = [Segment('main', 0x100, 0x200, 0x80000000),
+                Segment('overlay', 0x300, 0x380, 0x80000200, 'slot')]
+    config = {'segments': [{'type': 'code', 'start': 0x100, 'vram': 0x80000000, 'bss_size': 0x40},
+                           {'type': 'bin', 'start': 0x200}, [0x1000]]}
+    body = (0x500, 0x510, 0x80000300)
+    bank = [(0x500, 0x580, 0x80000300)]
+    assert separate_runtime_scope(body, segments, bank, config) == 'runtime_bank_7FFFFE00'
+    assert separate_runtime_scope(body, segments, [], config) == ''
+    assert separate_runtime_scope((0x500, 0x510, 0x80000210), segments,
+                                  [(0x500, 0x580, 0x80000210)], config) == ''
+    assert separate_runtime_scope((0x500, 0x510, 0x80000110), segments,
+                                  [(0x500, 0x580, 0x80000110)], config) == ''
+    assert separate_runtime_scope(body, segments[:1], bank, config) == ''
 
 
 def test_missing_emulator_is_reported_without_starting_a_game(tmp_path, monkeypatch):

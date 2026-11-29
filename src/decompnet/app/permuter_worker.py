@@ -35,7 +35,7 @@ WATCHED = ("read_cache.py", "metadata_rows.py", "function_rows.py", "candidate_s
            "app/target_guard_width_diff_repairs.py", "app/target_guard_width_repairs.py",
            "app/target_edge_diff_repairs.py", "app/target_edge_repairs.py",
            "app/target_schedule_diff_repairs.py", "app/target_schedule_repairs.py",
-           "app/target_conversion_diff_repairs.py", "app/target_conversion_order_repairs.py", "passthrough_argument_repairs.py", "permuter_gen.py", "permuter_capture.py", "permuter_formatting.py", "app/maintenance_tasks.py")
+           "app/target_conversion_diff_repairs.py", "app/target_conversion_order_repairs.py", "passthrough_argument_repairs.py", "permuter_gen.py", "permuter_capture.py", "permuter_formatting.py", "app/maintenance_tasks.py", "app/library_sweep.py")
 POLL_SECONDS = 1
 STOP_SECONDS = 5
 
@@ -410,6 +410,29 @@ def _worker_logging():
     log.info('Permuter worker starting: %s', build_info.label())
 
 
+def follow_symbol_edits(net) -> None:
+    """Rebuild the worker engine's symbol caches once a project's names change in the app.
+
+    The worker has an engine of its own, and a rename in the app drops only the app's cache. The worker then judged
+    the renamed saved C against the old names, so the Deep Permuter stopped with "Resolve the addresses of
+    <the new name>" until the worker was replaced."""
+    read, seen = getattr(net, "symbols", None), {}
+    if read is None:  # an engine with no symbol table has none to refresh
+        return
+
+    def symbols(project_id: int):
+        store = net.project_store(project_id)
+        # (read before the table is built, so a rename during the build is seen by the next call)
+        now = (store.read_version("scope_symbols"), store.read_version("naming"))
+        if seen.get(project_id) != now:
+            seen[project_id] = now
+            for cache in ("_syms", "_xrefs", "_asm_names"):
+                getattr(net, cache, {}).pop(project_id, None)
+        return read(project_id)
+
+    net.symbols = symbols
+
+
 def child(db_path: str, workspace: str) -> None:
     """Own one engine and its permuter; stdout carries only framed JSON replies."""
     from .engine import RomNetwork
@@ -419,6 +442,7 @@ def child(db_path: str, workspace: str) -> None:
     from .. import thread_cpu
     thread_cpu.start_worker('permuter')
     net = RomNetwork(db_path, Path(workspace))
+    follow_symbol_edits(net)
     permuter = net.permuter = Permuter(net)
     output_lock = threading.Lock()
     repair_stops: dict[int, threading.Event] = {}

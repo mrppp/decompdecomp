@@ -42,7 +42,7 @@ def run(twins, slug, job):
                        float('inf') if manual else similar_matches.MAX_ATTEMPTS)
         job._similar_budget = phase
     try:
-        if getattr(job, '_parallel_donors', False):
+        if getattr(job, '_parallel_donors', False) and slug not in twins.net.links:
             return parallel(twins, slug, phase)
         return similar_matches.run(twins, slug, phase)
     finally:
@@ -96,6 +96,28 @@ def search_partition(net, slug, function_ids, stop, progress, *, imported_since=
             'bytes': job.reuse_bytes}
 
 
+def donor_width(job, targets, default_workers, compile_limit):
+    """How many donor workers to run: the user's number, else every core's share when they chose maximum
+    throughput (as the deep permuter's lanes do), else the automatic width."""
+    requested = int(getattr(job, 'donor_workers', 0) or 0)
+    if requested:
+        return min(requested, targets)
+    if getattr(job, 'donor_maximum', False):
+        from . import deep_throughput
+        return min(deep_throughput.lanes(True), targets)
+    return min(default_workers, compile_limit, targets)
+
+
+def lane_slots(job, width):
+    """The compile slots the donor lanes share (deep_lanes.Lanes gives each lane its slice, at least two). The
+    automatic `width` leaves each lane two compiles in flight; maximum throughput passes 0, so each lane takes its
+    share of four per core, as the deep permuter's lanes do; the user's number is split between the lanes."""
+    requested = int(getattr(job, 'donor_compile_slots', 0) or 0)
+    if requested:
+        return requested
+    return 0 if getattr(job, 'donor_maximum', False) else width
+
+
 def parallel(twins, slug, job):
     from .. import compiler
     from . import deep_lanes, workers
@@ -104,14 +126,14 @@ def parallel(twins, slug, job):
 
     net = twins.net
     proj = net.project_row(slug)
-    if not similar_matches.destination_supported(net, proj):
+    if not similar_matches.destination_supported(net, proj, manual=bool(getattr(job, 'cross_exhaustive', False))):
         return 0
     if job.stop.is_set():
         return 0
     targets = [row['id'] for row in net.project_store(proj['id']).all(
         "SELECT id FROM main.functions WHERE project_id=? AND status='open' AND size BETWEEN ? AND ? ORDER BY size DESC, id",
         proj['id'], similar_matches.MIN_BYTES, similar_matches.MAX_BYTES)]
-    width = min(workers.WORKERS, compiler.concurrency_limit(), len(targets))
+    width = donor_width(job, len(targets), workers.WORKERS, compiler.concurrency_limit())
     since = getattr(job, 'cross_attempt_start', None)
     if width < 2:
         before = job.cross_matched
@@ -131,7 +153,7 @@ def parallel(twins, slug, job):
     # Balance long and short functions across lanes. A destination and its history
     # belong to one lane for the entire pass, including its follow-up repairs.
     partitions = [targets[index::width] for index in range(width)]
-    lanes = deep_lanes.Lanes(net, width, width, maximum=True)
+    lanes = deep_lanes.Lanes(net, width, lane_slots(job, width), maximum=True)
     lock = threading.Lock()
     snapshots = {}
     finished = {}
