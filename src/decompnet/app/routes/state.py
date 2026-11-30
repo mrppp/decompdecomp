@@ -445,6 +445,7 @@ def register(app: App) -> None:
             return fail(e, 503)
         q = request.query_params
         toolchain = q.get("toolchain") or None
+        console = q.get("console") or None  # explicit console/platform override when detection is wrong
         scope = q.get("scope") or None  # what the project covers, where its console sets library code aside
         project_layout = q.get("layout") == "project"  # a ROM game also laid out as a project folder
         try:  # the answers to the console's import_options (JSON, an object of strings)
@@ -496,11 +497,12 @@ def register(app: App) -> None:
 
         def work(log):
             if all_compilers:  # a project console's build needs its compiler from the start: installed first
-                install_project_compilers(game, accept, log)
+                install_project_compilers(game, accept, log, console)
             new_roms = []
             try:
                 slug = net.import_rom(game, toolchain=toolchain, confirmed=True, name=name, log=log, scope=scope,
-                                     options=options, project_layout=project_layout, on_new_rom=new_roms.append)
+                                     options=options, project_layout=project_layout, on_new_rom=new_roms.append,
+                                     console=console)
             finally:
                 if uploaded:
                     shutil.rmtree(game.parent, ignore_errors=True)
@@ -669,13 +671,13 @@ def register(app: App) -> None:
     app.autopilot = autopilot
 
 
-def install_project_compilers(game, accept: bool, log) -> None:
+def install_project_compilers(game, accept: bool, log, console_id: str | None = None) -> None:
     """The import card's "Install the missing compiler first", for a game of a project console (DOS: OpenWatcom 2):
     its compilers the app downloads, before the import, whose first build names the compiler's path. A ROM console's
     are installed after its import, which then tests them all (Engine.install_compilers). Kits (the user's own
     copies) aren't downloads; a proprietary compiler only with the user's consent."""
     try:
-        console = consoles.identify(game)
+        console = consoles.by_id(console_id) if console_id else consoles.identify(game)
     except Exception:  # noqa: BLE001  the import says what the file is
         return
     if console.mode != consoles.PROJECT:

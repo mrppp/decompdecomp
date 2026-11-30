@@ -969,6 +969,14 @@ def get(platform: str | None) -> Console:
     return _BY_ID.get(platform or "") or Console(id=platform or "", name=platform or "")
 
 
+def by_id(platform: str) -> Console:
+    """A known console by id or alias, for an explicit override. Unknown platforms are refused."""
+    console = _BY_ID.get(platform or "")
+    if console is None:
+        raise RomError(f"unknown platform {platform!r}")
+    return console
+
+
 def of(cfg: dict) -> Console:
     """The console of a project, from its settings. ROM projects from before configs named their platform are N64
     ones."""

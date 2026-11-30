@@ -519,8 +519,15 @@ async function pickFile(file, extras = []) {
   updateAnalyse();
 }
 
+function consoleOptions(detected = "") {
+  const list = (S.st?.consoles || []).filter((c) => c.mode);
+  return `<option value="">Detect automatically${detected ? ` (${esc(detected)})` : ""}</option>`
+    + list.map((c) => `<option value="${esc(c.id)}"${c.id === detected ? " selected" : ""}>${esc(c.name)} (${esc(c.id)})</option>`).join("");
+}
+
 function setupCompilers(info) {
   const p = info.platform, select = $("compilerPick"), note = $("compilerNote");
+  $("consolePick").innerHTML = consoleOptions(p);
   const con = consoleOf(p) || { mode: "", compilers: [], packs: [], default_compiler: "" };
   $("compilerRow").hidden = false; note.hidden = true; $("mwConsent").hidden = true; $("mwAccept").checked = false;
   $("allCompilers").hidden = true;
@@ -719,7 +726,9 @@ $("analyse").onclick = async () => {
   const chosen = Object.fromEntries([...$("importOptions").querySelectorAll("select[data-option]")].map((s) => [s.dataset.option, s.value]));
   const options = Object.keys(chosen).length ? `&options=${encodeURIComponent(JSON.stringify(chosen))}` : "";
   const layout = !$("layoutRow").hidden && $("layoutPick").checked ? "&layout=project" : "";
-  runImport(`confirmed=1${tc ? `&toolchain=${encodeURIComponent(tc)}` : ""}${scope ? `&scope=${scope}` : ""}${options}${layout}${all}${extras}`, body, title, picked.name);
+  const override = $("consolePick").value;
+  const consoleQuery = override ? `&console=${encodeURIComponent(override)}` : "";
+  runImport(`confirmed=1${tc ? `&toolchain=${encodeURIComponent(tc)}` : ""}${scope ? `&scope=${scope}` : ""}${options}${layout}${all}${extras}${consoleQuery}`, body, title, picked.name);
 };
 $("pathPick").onclick = (e) => { e.stopPropagation(); askPath(); };
 function askPath(why = "") {
@@ -730,6 +739,7 @@ function askPath(why = "") {
     ${asks ? `<label class="field"><span>What should this project cover? (where decompdecomp recognises library code)</span><select id="ppScope">
       <option value="game" selected>The game's own code: library and middleware code it recognises is left out of agents' work and progress</option>
       <option value="program">The whole program: every function is decompiled and counted</option></select></label>` : ""}
+    <label class="field"><span>Console / platform override</span><select id="ppConsole">${consoleOptions()}</select></label>
     <label class="check"><input type="checkbox" id="ppOwn"><span>This is my own copy of this game, obtained legally. The results stay with me for my own use.</span></label>
     <div class="row"><button class="primary" id="ppGo" type="button" disabled>Start decompiling</button><button class="ghost" data-close type="button">Cancel</button></div>`);
   body.querySelector("#ppOwn").onchange = () => { $("ppGo").disabled = !$("ppOwn").checked; };
@@ -737,8 +747,9 @@ function askPath(why = "") {
     const path = $("ppPath").value.trim();
     if (!path) return;
     const scope = asks ? $("ppScope").value : "";
+    const override = $("ppConsole").value;
     closeDialog();
-    runImport(`confirmed=1&path=${encodeURIComponent(path)}${scope ? `&scope=${scope}` : ""}`, undefined, "Analysing your game…");
+    runImport(`confirmed=1&path=${encodeURIComponent(path)}${scope ? `&scope=${scope}` : ""}${override ? `&console=${encodeURIComponent(override)}` : ""}`, undefined, "Analysing your game…");
   };
 }
 $("demoBtn").onclick = () => runImport("demo=1", undefined, "Opening Demo Quest 64…");

@@ -188,21 +188,25 @@ def _recreated_matches(net, pid, gone, compatible_analysis):
 class ImportMixin:
     def import_rom(self, data: bytes | Path, *, toolchain: str | None = None, flags: list[str] | None = None,
                    confirmed: bool = False, name: str = "", log=print, scope: str | None = None,
-                   options: dict | None = None, project_layout: bool = False, on_new_rom=None) -> str:
+                   options: dict | None = None, project_layout: bool = False, on_new_rom=None,
+                   console: str | None = None) -> str:
         """Import a game the user owns (ROM bytes, or a file such as a disc image): split it, store every function
         as a target. Returns the slug. `scope`: what the project covers, where its console sets library code aside
         ("game", the default, or "program": forks/project.py SCOPES). `options`: answers to the console's
         import_options. `project_layout`: a ROM-mode game also gets its project folder (setup_project_layout);
         if that fails the import still stands, and the project page can set it up again.
-        `on_new_rom` receives the slug only when the ROM split created a project."""
+        `on_new_rom` receives the slug only when the ROM split created a project. `console` overrides detection
+        with a known console id or alias, for files the sniff guesses wrongly."""
         if not confirmed:
             raise NetworkError("confirm that this is your own legally obtained copy of the game")
         if isinstance(data, Path) and data.is_dir():  # a game that is a folder (a PC game: its .exe and DLLs)
             data = consoles.game_in(data)
             log(f"the game's program in that folder: {data.name}")
-        console = consoles.identify(data)
-        slug = console.import_game(self, data, toolchain=toolchain, flags=flags, name=name, log=log, scope=scope,
-                                   options=options, on_new_rom=on_new_rom)
+        chosen = consoles.by_id(console) if console else consoles.identify(data)
+        if console:
+            log(f"using the console override: {chosen.name}")
+        slug = chosen.import_game(self, data, toolchain=toolchain, flags=flags, name=name, log=log, scope=scope,
+                                  options=options, on_new_rom=on_new_rom)
         if project_layout and not self.fork_slug(slug):  # a project-mode game is a project folder already
             from ...rom.export import ExportError
             try:
