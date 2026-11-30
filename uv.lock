@@ -326,8 +326,8 @@ wheels = [
 [[package]]
 name = "decompassets"
 version = "0.71.0"
-source = { url = "https://github.com/RetroReversing/decomp-assets/archive/refs/tags/v0.348.0.tar.gz" }
-sdist = { hash = "sha256:b14ec1eb1c36b0a842dbae5aa33d0307818fd49152e816fdeee89e2508dc8790" }
+source = { url = "https://github.com/RetroReversing/decomp-assets/archive/refs/tags/v0.355.0.tar.gz" }
+sdist = { hash = "sha256:965559b5cc72506ad673be1d23c63469a6bc644c3ab53fab41a9dbc57b8cd8f9" }
 
 [[package]]
 name = "decompnet"
@@ -335,6 +335,7 @@ version = "1.0.14+rr.19"
 source = { editable = "." }
 dependencies = [
     { name = "capstone" },
+    { name = "certifi" },
     { name = "cython" },
     { name = "decompassets" },
     { name = "decomprepair" },
@@ -365,9 +366,10 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "capstone", specifier = ">=5.0.9" },
+    { name = "certifi", specifier = ">=2024.8.30" },
     { name = "cython", specifier = ">=3.1" },
-    { name = "decompassets", url = "https://github.com/RetroReversing/decomp-assets/archive/refs/tags/v0.348.0.tar.gz" },
-    { name = "decomprepair", url = "https://github.com/RetroReversing/decomp-repair/archive/refs/tags/v0.6.584.tar.gz" },
+    { name = "decompassets", url = "https://github.com/RetroReversing/decomp-assets/archive/refs/tags/v0.355.0.tar.gz" },
+    { name = "decomprepair", url = "https://github.com/RetroReversing/decomp-repair/archive/refs/tags/v0.6.591.tar.gz" },
     { name = "httpx", specifier = ">=0.28" },
     { name = "mcp", specifier = ">=2.3.0" },
     { name = "ninja", specifier = ">=1.11" },
@@ -394,13 +396,13 @@ dev = [
 
 [[package]]
 name = "decomprepair"
-version = "0.6.584"
-source = { url = "https://github.com/RetroReversing/decomp-repair/archive/refs/tags/v0.6.584.tar.gz" }
+version = "0.6.591"
+source = { url = "https://github.com/RetroReversing/decomp-repair/archive/refs/tags/v0.6.591.tar.gz" }
 dependencies = [
     { name = "capstone" },
     { name = "rabbitizer" },
 ]
-sdist = { hash = "sha256:35b49559c35a7a9195a697afd02fea829d582f79bb17686c6703dd21288f143a" }
+sdist = { hash = "sha256:05297045a1527d91d9dd97870b357237625a721d75e39e822544093b5425c224" }
 
 [package.metadata]
 requires-dist = [

@@ -39,6 +39,8 @@ def test_requested_scene_adds_later_textures_and_merges_loaded_meshes(tmp_path, 
         runtime_burp_models,
         runtime_packed_graphics,
         runtime_ptr_audio,
+        runtime_ring12_indexed,
+        runtime_ring12_local_models,
         runtime_rle_sprites,
     )
 
@@ -52,6 +54,11 @@ def test_requested_scene_adds_later_textures_and_merges_loaded_meshes(tmp_path, 
         return SimpleNamespace(timed_out=False)
     monkeypatch.setattr(runtime_textures.emulator,'run',run)
     monkeypatch.setattr(detector,'regions',lambda image,snapshots:[dict(offset=2 if b'later' in snapshots else 1,size=1,layout='test')])
+    monkeypatch.setattr(runtime_ring12_indexed, 'regions', lambda image, snapshots, **kwargs:
+                        [dict(offset=9, size=1, layout='ring')] if b'later' in snapshots else [])
+    monkeypatch.setattr(runtime_ring12_local_models, 'regions', lambda image, snapshots, **kwargs:
+                        [dict(offset=10, size=1, layout='ring-model', polygon_offset=n)
+                         for n in (11, 12)] if b'later' in snapshots else [])
     def packed(image,snapshots,**kwargs):
         name = 'later' if b'later' in snapshots else 'opening'
         return [dict(offset=7,layout='runtime-packed-model',meshes=[dict(commands=name,base=0,vertices=4,triangles=2)])]
@@ -63,7 +70,8 @@ def test_requested_scene_adds_later_textures_and_merges_loaded_meshes(tmp_path, 
     monkeypatch.setattr(indexed_bitstream_images,'directories',lambda *args:[])
     result = runtime_textures.observe(rom.read_bytes(),rom,sha1(rom.read_bytes()).hexdigest(),
         context={'runtime_scene':dict(vis=12000,inputs='600:START,608:')})
-    assert {a['offset'] for a in result} == {1,2,7}
+    assert {a['offset'] for a in result} == {1,2,7,9,10}
+    assert {a['polygon_offset'] for a in result if a['offset'] == 10} == {11, 12}
     model = next(a for a in result if a['offset']==7)
     assert {m['commands'] for m in model['meshes']} == {'opening','later'}
     assert calls[-1] == (12000,'600:START,608:')
@@ -783,3 +791,31 @@ def test_generated_model_observation_keeps_distinct_captured_meshes(tmp_path, mo
     bank, = [asset for asset in assets if asset.get('layout') == runtime_generated_lz_models.LAYOUT]
     assert [bytes.fromhex(item['data']) for item in bank['meshes']] == [b'title', b'game']
     assert (bank['vertices'], bank['triangles']) == (6, 2)
+
+
+def test_rnc_chunk_meshes_merge_between_runtime_captures(tmp_path, monkeypatch):
+    from decompassets.n64 import runtime_packed_graphics
+
+    rom = tmp_path / 'game.z64'
+    rom.write_bytes(bytes.fromhex('80371240') + b'original')
+    monkeypatch.setattr(runtime_textures.emulator, 'installed', lambda: tmp_path)
+
+    def run(path, vis, *, dumps, **kwargs):
+        for dump in dumps.values():
+            dump.write_bytes(b'game' if kwargs.get('inputs') else b'title')
+        return runtime_textures.emulator.Run(vis=vis)
+
+    def packed(image, snapshots, *, progress):
+        first = dict(name='Mesh 1', data='a', faces=[[0, 1, 2]], vertices=4, triangles=3)
+        second = dict(name='Mesh 2', data='b', faces=[[0, 1, 2]], vertices=5, triangles=4)
+        meshes = [first, second] if b'game' in snapshots else [first]
+        return [dict(offset=100, layout='runtime-rnc-chunk-model', meshes=meshes,
+                     vertices=sum(m['vertices'] for m in meshes), triangles=sum(m['triangles'] for m in meshes))]
+
+    monkeypatch.setattr(runtime_textures.emulator, 'run', run)
+    monkeypatch.setattr(detector, 'regions', lambda image, snapshots: [dict(offset=1, size=1, layout='texture')])
+    monkeypatch.setattr(runtime_packed_graphics, 'regions', packed)
+    assets = runtime_textures.observe(b'image', rom, sha1(rom.read_bytes()).hexdigest())
+    model = next(asset for asset in assets if asset['layout'] == 'runtime-rnc-chunk-model')
+    assert [mesh['data'] for mesh in model['meshes']] == ['a', 'b']
+    assert (model['vertices'], model['triangles']) == (9, 7)

@@ -113,6 +113,23 @@ def test_map_reading_handles_both_line_shapes_and_skips_discarded_sections():
                         ("build/us/src/b.o", ".text"): (0x80000010, 0x10)}
 
 
+def test_differently_named_single_linker_map_can_prove_the_build(tmp_path):
+    proj = project(tmp_path)
+    folder = proj.root / 'build/us'
+    (folder / 'game.map').rename(folder / 'layout.map')
+    assert maprefs.generate(proj, 'us', log=lambda *_: None)
+    assert len(json.loads((proj.root / 'objdiff.json').read_text())['units']) == 2
+
+
+def test_differently_named_maps_must_be_unambiguous(tmp_path):
+    proj = project(tmp_path)
+    folder = proj.root / 'build/us'
+    (folder / 'game.map').rename(folder / 'layout.map')
+    (folder / 'other.map').write_text(MAP)
+    with pytest.raises(ForkError, match='linked ELF and linker map'):
+        maprefs.find_link(proj.root)
+
+
 def test_a_matching_build_gets_references_proved_against_the_original(tmp_path):
     proj = project(tmp_path)
     assert maprefs.generate(proj, "us", log=lambda *_: None) is True
@@ -134,6 +151,28 @@ def test_an_object_that_differs_from_the_original_is_left_out_and_named(tmp_path
     config = json.loads((proj.root / "objdiff.json").read_text())
     assert [u["name"] for u in config["units"]] == ["src/a"]
     assert "src/b.c" in config["coverage_notes"][0]
+
+
+def test_linker_placed_nonallocated_rodata_is_relocated_and_verified(tmp_path):
+    # Some toolchains omit SHF_ALLOC on rodata, even when the linker places
+    # it and the code refers to its section symbol.
+    table, strings = symtab([("", 0, 0, 3, 2)])
+    reloc = struct.pack(">II", 0, 1 << 8 | 2)  # R_MIPS_32 against the rodata section
+    obj = be_elf([(".text", SHT_PROGBITS, SHF_ALLOC | SHF_EXEC, 0, word(0), 0, 0, 0),
+                  (".rodata", SHT_PROGBITS, 1, 0, word(0x12345678), 0, 0, 0),
+                  (".rel.text", SHT_REL, 0, 0, reloc, 4, 1, 8),
+                  (".symtab", SHT_SYMTAB, 0, 0, table, 5, 2, 16),
+                  (".strtab", SHT_STRTAB, 0, 0, strings, 0, 0, 0)])
+    path = tmp_path / 'a.o'
+    path.write_bytes(obj)
+    addresses = {('a.o', '.text'): (0x80000000, 4), ('a.o', '.rodata'): (0x80000004, 4)}
+    image = word(0x80000004, 0x12345678)
+    ranges = [(0x80000000, 8, 0)]
+    assert maprefs.verify_object(path, 'a.o', addresses, {}, ranges, image)[0] == ['.text', '.rodata']
+    with pytest.raises(maprefs.Unverified, match='rodata does not reproduce'):
+        maprefs.verify_object(path, 'a.o', addresses, {}, ranges, image[:4] + bytes(4))
+    with pytest.raises(maprefs.Unverified, match='link dropped'):
+        maprefs.verify_object(path, 'a.o', {('a.o', '.text'): (0x80000000, 4)}, {}, ranges, image)
 
 
 def test_nothing_is_published_when_no_object_reproduces_the_original(tmp_path):

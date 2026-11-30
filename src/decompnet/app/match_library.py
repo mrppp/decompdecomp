@@ -633,7 +633,8 @@ class Library:
             for index,row in enumerate(targets):
                 if lane.stopped() or (bounded and exhausted(job)):break
                 report(job,'Checking indexed matches',game=proj['name'],function=row['name'],done=offset+index,total=total)
-                lane.submit((proj['id'],row['id']),functools.partial(context.trial,row['id']))
+                lane.submit((proj['id'],row['id']),functools.partial(context.trial,row['id']),
+                            meta={'game':proj['name'],'function':row['name']})
         except BaseException:
             if own:lane.__exit__(*sys.exc_info())
             raise
@@ -691,11 +692,13 @@ class _ReuseContext:
     def _trial(self, b, pb):
         from ..project import compiler_for
         from ..rom.symbols import Symbol, SymbolTable
-        from .cross_fanout import count
+        from .cross_fanout import count, set_active
         from .cross_game_progress import report
         from .twins import Print, _declared, apply, renames, rom_renames
         net,twins,proj,job=self.net,self.twins,self.proj,self.job
         candidates=self.candidates(pb.key,pb.size)
+        if donor_slug := (getattr(job, 'donor_slug', '') or None):
+            candidates = [item for item in candidates if item['source_slug'] == donor_slug]
         if not self.fork:
             own=compiler_for(net.cfg(proj),b['vram'],b)
             own_flags=own['flags'].split() if isinstance(own['flags'],str) else own['flags']
@@ -730,6 +733,8 @@ class _ReuseContext:
             donor=net.store.one('SELECT id FROM projects WHERE slug=?',item['source_slug'])
             live=net.project_store(donor['id']).one("SELECT f.name,p.slug,p.name AS game FROM cross_game_index i JOIN functions f ON f.id=i.function_id JOIN projects p ON p.id=i.project_id WHERE p.slug=? AND i.fingerprint=? AND i.size=? AND f.status='matched' ORDER BY f.name=? DESC LIMIT 1",item['source_slug'],pb.key,pb.size,item['name']) if donor else None
             donor_name=live['name'] if live else item['name']
+            set_active(job,(proj['id'],b['id']),game=proj['name'],function=b['name'],
+                       donor=donor_name,donor_game=live['game'] if live else item['game'])
             outcome,why=twins._attempt_twin(self.agent,proj,{'name':donor_name},b,source,
                                           origin=' in '+item['game']+' (local match library)',theirs=self.fork)
             with net.project_store(proj['id']).tx() as db:
