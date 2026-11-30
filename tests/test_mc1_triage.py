@@ -23,7 +23,8 @@ class Store:
             );
             CREATE TABLE attempts(
               id INTEGER PRIMARY KEY, function_id INTEGER, agent_id INTEGER,
-              score INTEGER, compiled INTEGER, via TEXT, created_at REAL
+              score INTEGER, compiled INTEGER, via TEXT, created_at REAL,
+              score_improved INTEGER
             );
             """
         )
@@ -75,8 +76,9 @@ def test_bucket_boundaries_and_queue_fields(store):
     store.add("func_00000065", score=101)
     fid = store.add("func_000000FF")
     store.db.execute(
-        "INSERT INTO attempts(function_id,agent_id,score,compiled,via,created_at) VALUES(?,?,?,?,?,?)",
-        (fid, 1, 17, 1, "test", 1.0),
+        "INSERT INTO attempts(function_id,agent_id,score,compiled,via,created_at,score_improved) "
+        "VALUES(?,?,?,?,?,?,?)",
+        (fid, 1, 17, 1, "test", 1.0, 0),
     )
 
     counts = mc1_triage.buckets(store)
@@ -87,6 +89,28 @@ def test_bucket_boundaries_and_queue_fields(store):
     unbucketed = mc1_triage.queue(store, "unbucketed")
     assert len(unbucketed) == 1
     assert unbucketed[0]["last_attempt"]["via"] == "test"
+
+
+def test_retry_state_uses_only_recent_attempts(store):
+    fid = store.add("func_00000010", score=10)
+    for n in range(3):
+        store.db.execute(
+            "INSERT INTO attempts(function_id,agent_id,score,compiled,via,created_at,score_improved) "
+            "VALUES(?,?,?,?,?,?,?)",
+            (fid, 1, 10, 1, "test", float(n), 0),
+        )
+    item = mc1_triage.queue(store, "<=20")[0]
+    assert item["retry_state"] == "stop"
+    assert item["non_improving_streak"] == 3
+
+    store.db.execute(
+        "INSERT INTO attempts(function_id,agent_id,score,compiled,via,created_at,score_improved) "
+        "VALUES(?,?,?,?,?,?,?)",
+        (fid, 1, 4, 1, "test", 4.0, 1),
+    )
+    item = mc1_triage.queue(store, "<=20")[0]
+    assert item["retry_state"] == "continue"
+    assert item["non_improving_streak"] == 0
 
 
 def test_summary_and_queue_do_not_mutate(store):

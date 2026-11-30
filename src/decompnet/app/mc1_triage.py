@@ -101,6 +101,21 @@ def buckets(store) -> dict[str, int]:
     return counts
 
 
+def retry_state(attempts: list) -> tuple[str, int]:
+    """Advisory retry state from recorded attempts only.
+
+    Three consecutive non-improving attempts park the function. Saved C edits do
+    not reset the streak because only attempt rows are considered.
+    """
+    streak = 0
+    for row in attempts:  # queue passes newest first
+        improved = row["score_improved"] if "score_improved" in row.keys() else None
+        if improved:
+            break
+        streak += 1
+    return ("stop" if streak >= 3 else "continue"), streak
+
+
 def queue(store, bucket: str = "<=20", limit: int = 200) -> list[dict]:
     """A bounded near-match queue for one difference bucket. Read-only."""
     if bucket not in BUCKETS:
@@ -118,9 +133,11 @@ def queue(store, bucket: str = "<=20", limit: int = 200) -> list[dict]:
             continue
         meta = _meta(row)
         category, confidence, evidence = classify(row)
-        last = store.all(
-            "SELECT id,agent_id,score,compiled,via,created_at FROM attempts "
-            "WHERE function_id=? ORDER BY id DESC LIMIT 1", row["id"])
+        recent = store.all(
+            "SELECT id,agent_id,score,compiled,via,created_at,score_improved FROM attempts "
+            "WHERE function_id=? ORDER BY id DESC LIMIT 8", row["id"])
+        state, streak = retry_state(recent)
+        last = recent[0] if recent else None
         out.append({
             "id": row["id"],
             "name": row["name"],
@@ -138,7 +155,9 @@ def queue(store, bucket: str = "<=20", limit: int = 200) -> list[dict]:
             "vram": row["vram"],
             "meta_flags": _flags(meta),
             "compiler_hint": meta.get("compiler") or meta.get("toolchain") or "",
-            "last_attempt": dict(last[0]) if last else None,
+            "last_attempt": dict(last) if last else None,
+            "retry_state": state,
+            "non_improving_streak": streak,
         })
     out.sort(key=lambda r: (r["score"] is None, r["score"] or 0, r["name"] or ""))
     return out[:limit]
