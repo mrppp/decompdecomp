@@ -107,6 +107,7 @@ class Nintendo64(Console):
     port_kit = PORT_KIT
     emulator = emulator
     runtime_asset_script = True
+    runtime_controller_pak = True
     recompiler = recomp
     as_flags = ("-EB", "-march=vr4300", "-mabi=32")
     reference_tools = ("binutils-mips", "mips-ps2-decompals-as", "mips-ps2-decompals-ld")
@@ -570,6 +571,16 @@ class Nintendo64(Console):
         from .packed_pointers import is_data
 
         return is_data(image, offset)
+
+    def import_coprocessor_overlays(self, image):
+        from .rsp_prefix import graphics_overlay_blocks
+
+        return graphics_overlay_blocks(image)
+
+    def import_encoded_payload(self, image, offset, *, check=lambda: None):
+        from decompassets.n64.runtime_ring12_indexed import containing_record
+
+        return containing_record(image, offset, check=check)
 
     def import_nonpointer_ranges(self, image, segments):
         from .packed_pointers import audio_payloads

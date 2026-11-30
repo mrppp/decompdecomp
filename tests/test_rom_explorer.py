@@ -784,6 +784,17 @@ def test_validated_preview_at_a_nested_resource_start_takes_precedence():
         assert next(row for row in rows if row['start']==24)['detected_asset']==model
 
 
+def test_validated_media_takes_precedence_over_same_compressed_extent():
+    compressed = dict(offset=8, size=80, kind='compressed', media='metadata', confidence='validated',
+                      preview_settings={})
+    texture = dict(offset=8, size=80, kind='image', media='image', confidence='validated', preview_settings={})
+    for assets in ([compressed, texture], [texture, compressed]):
+        rows = analyse(bytes(128), [], [], [], assets=assets)['regions']
+        row = next(row for row in rows if row['start'] == 8)
+        assert row['kind'] == 'image' and row['detected_asset'] == texture
+        assert compressed in row['evidence']
+
+
 def test_region_can_preview_two_detected_assets_at_the_same_offset(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
@@ -922,3 +933,13 @@ def test_detected_image_preview_survives_region_boundaries(tmp_path, monkeypatch
     shown = rom_explorer.asset_preview(net, 'game', dict(region=row['id'], image_hash=hashlib.sha256(image).hexdigest()))
     assert shown['media'] == 'image'
     assert shown['details']['width'] == shown['details']['height'] == 2
+
+
+def test_later_scene_validates_optional_controller_pak():
+    from decompnet.app import rom_explorer
+    from decompnet.network import NetworkError
+
+    assert rom_explorer.scene_request({'vis': 60, 'inputs': '1:A', 'controller_pak': True})['controller_pak'] is True
+    assert not rom_explorer.scene_request({'vis': 60, 'inputs': '1:A'}).get('controller_pak', False)
+    with pytest.raises(NetworkError):
+        rom_explorer.scene_request({'vis': 60, 'inputs': '1:A', 'controller_pak': 'yes'})
