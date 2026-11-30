@@ -148,11 +148,12 @@ def expand_partial_links(root: Path, addresses: dict) -> set[str]:
     return containers
 
 
-def object_sections(elf: ELFFile) -> dict[str, tuple[int, str, int, bytes | None]]:
-    """{section name: (index, type, size, contents or None for NOBITS)} for the allocated sections of an object."""
+def object_sections(elf: ELFFile, mapped: set[str] = frozenset()) -> dict[str, tuple[int, str, int, bytes | None]]:
+    """Allocated sections and initialized sections explicitly placed by the linker."""
     found = {}
     for index, section in enumerate(elf.iter_sections()):
-        if not section['sh_flags'] & 2 or not section['sh_size']:
+        if not section['sh_size'] or not (section['sh_flags'] & 2 or
+                                           section.name in mapped and section['sh_type'] == 'SHT_PROGBITS'):
             continue
         nobits = section['sh_type'] == 'SHT_NOBITS'
         found[section.name] = (index, section['sh_type'], section['sh_size'], None if nobits else section.data())
@@ -195,7 +196,11 @@ def relocate(obj: ELFFile, key: str, addresses: dict[tuple[str, str], tuple[int,
              globals_: dict[str, int | None]) -> dict[str, bytes]:
     """Each initialized allocated section of one built object with its relocations applied at the addresses the
     link gave it. Raises Unverified for what it cannot place or resolve."""
-    sections = object_sections(obj)
+    # Some older assemblers omit SHF_ALLOC on rodata even though the linker
+    # script places it in the image. Verify that data too before accepting code
+    # that relocates against it; unmapped debug sections remain excluded.
+    sections = object_sections(obj, {name for (owner, name), placement in addresses.items()
+                                    if owner == key and placement})
     names = {index: name for name, (index, *_rest) in sections.items()}
     placed = {}
     for name, (_index, kind, size, _data) in sections.items():
@@ -346,6 +351,14 @@ def find_link(root: Path) -> tuple[Path, Path]:
                 pairs.append((linker_map.stat().st_size, elf, linker_map))
                 break
     if not pairs:
+        # Some Makefiles name the executable and map differently. Accept only
+        # an unambiguous sibling pair; object and original-image verification
+        # still has to prove that the map describes this build.
+        elfs = [p for p in build.rglob('*.elf') if p.is_file() and p.stat().st_size] if build.is_dir() else []
+        if len(elfs) == 1:
+            maps = [p for p in elfs[0].parent.glob('*.map') if p.is_file() and p.stat().st_size]
+            if len(maps) == 1:
+                return elfs[0], maps[0]
         raise ForkError("references from the build need its linked ELF and linker map; build the project first")
     pairs.sort(key=lambda item: (-item[0], item[1].as_posix()))
     if len(pairs) > 1 and pairs[0][0] == pairs[1][0]:

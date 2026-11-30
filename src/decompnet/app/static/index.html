@@ -691,6 +691,12 @@
           <label class="port-runtime" title="The game compiled for the Steam Deck (SteamOS), in a full-screen window of its own: a folder to copy to the Deck and add to Steam as a non-Steam game, with your local ROM in it. The Deck's controls, sound and saves work; SDL3 comes from the Steam client the Deck already has. It builds on any computer.">
             <input type="checkbox" id="portExportSteamDeck" value="steamdeck"><span>For Steam Deck (non-Steam game)</span>
           </label>
+          <label class="port-runtime" title="The game compiled for 64-bit ARM Linux, full screen: a port for ROCKNIX on the Retroid Pocket 5, Mini and Flip 2 (and other PortMaster handhelds), to copy to the card's ports folder, with your local ROM in it. The device's buttons, sound and saves work; SDL3 comes from ROCKNIX. For stock Android, use the APK export below. It builds on any computer.">
+            <input type="checkbox" id="portExportRetroid" value="retroid"><span>For Retroid Pocket (ROCKNIX port)</span>
+          </label>
+          <label class="port-runtime" title="An installable app (APK) for the Retroid Pocket on its own Android, and any other 64-bit ARM Android 8.0+ handheld, signed with a key kept in your data folder so a new export installs over the old one. Your local ROM is inside it: keep it to yourself. The device's buttons, sound and saves work. It builds on any computer, with no Android SDK.">
+            <input type="checkbox" id="portExportAndroid" value="android"><span>For Retroid Pocket / Android (APK)</span>
+          </label>
         </fieldset>
         <p class="small muted" id="portExportBuildHint" hidden>Choose N64 compatibility and the decompdecomp runtime to export.</p>
         <p class="small muted" id="portExportStatus" role="status"></p>
@@ -700,6 +706,32 @@
         </div>
         <pre id="portExportLog" class="joblog" hidden></pre>
         <div class="note export-next" id="portExportNext" hidden></div>
+      </div>
+    </section>
+    <section class="panel" id="touchPanel" hidden>
+      <div class="pad">
+        <details id="touchDetails">
+          <summary><h3 style="display:inline">Touch controls</h3> <span class="small muted">— on-screen buttons for Android, iPhone / iPad, web and other touchscreen exports; any controller still works</span></summary>
+          <div class="row touch-toolbar">
+            <label class="check"><input type="checkbox" id="touchEnabled"><span>Show touch controls</span></label>
+            <label class="check"><input type="checkbox" id="touchHidePad"><span>Hide them while a controller is used</span></label>
+            <label class="small">Preview screen
+              <select id="touchAspect"><option value="16/9">16:9 (Retroid Pocket, most)</option><option value="19.5/9">19.5:9 (iPhone)</option><option value="20/9">20:9 (Android phone)</option><option value="4/3">4:3 (iPad / tablet)</option></select></label>
+            <label class="check"><input type="checkbox" id="touchShowPressed"><span>Show as pressed</span></label>
+          </div>
+          <div class="touch-editor">
+            <div class="touch-stage" id="touchStage" aria-label="Screen preview: drag controls to move them, drag a corner to resize"><div class="touch-game">game</div></div>
+            <div class="touch-inspector" id="touchInspector"></div>
+          </div>
+          <div class="row port-actions">
+            <button class="ghost small-btn" id="touchAddButton" type="button">Add button</button>
+            <button class="ghost small-btn" id="touchAddStick" type="button">Add stick</button>
+            <button class="ghost small-btn" id="touchAddDpad" type="button">Add d-pad</button>
+            <button class="ghost small-btn" id="touchReset" type="button">Reset to default</button>
+            <button class="primary small-btn" id="touchSave" type="button">Save touch controls</button>
+          </div>
+          <p class="small muted" id="touchStatus" role="status"></p>
+        </details>
       </div>
     </section>
     <section class="panel">
@@ -760,6 +792,7 @@
         <div class="deep-sweep-counts" id="deepSweepCounts" aria-label="Deep permuter results">
           <button type="button" class="deep-metric" id="deepSweepMetricMatched" aria-haspopup="dialog" title="View matched functions"><b id="deepSweepMatched">0</b><span>Matched<span aria-hidden="true">↗</span></span></button>
           <button type="button" class="deep-metric" id="deepSweepMetricImproved" aria-haspopup="dialog" title="View improved functions"><b id="deepSweepImproved">0</b><span>Improved<span aria-hidden="true">↗</span></span></button>
+          <button type="button" class="deep-metric" id="deepSweepMetricDone" aria-haspopup="dialog" title="View completed functions"><b id="deepSweepDone">0</b><span>Done<span aria-hidden="true">↗</span></span></button>
           <button type="button" class="deep-metric" id="deepSweepMetricActive" aria-haspopup="dialog" title="View searching now functions"><b id="deepSweepActive">0</b><span>Searching now<span aria-hidden="true">↗</span></span></button>
           <button type="button" class="deep-metric" id="deepSweepMetricEligible" aria-haspopup="dialog" title="View eligible functions and candidate checks"><b id="deepSweepEligible">—</b><span>Eligible<span aria-hidden="true">↗</span></span></button>
         </div>
@@ -772,7 +805,7 @@
             <span id="deepSweepPausedGroup" hidden><b id="deepSweepPaused">0</b> paused early</span>
             <button type="button" id="deepSweepBlockedGroup" class="ghost small-btn" aria-haspopup="dialog" hidden><b id="deepSweepBlocked">0</b> need attention <span aria-hidden="true">↗</span></button>
           </div>
-          <span hidden><b id="deepSweepDone">0</b><b id="deepSweepLeft">0</b></span>
+          <span hidden><b id="deepSweepLeft">0</b></span>
         </div>
         </div>
         <div id="deepSweepSettingsHome" hidden>
@@ -792,6 +825,7 @@
             <option value="random">In random order</option>
           </select><small>The order a pass takes the project's open functions in. A function without a score yet is searched last (after its baseline is measured).</small></label>
           <h3>CPU use</h3>
+          <label class="deep-sweep-repeat"><input id="deepSweepAllRepairs" type="checkbox"><span>Try every known repair<small>Ignore the minutes and candidate limits: visit every targeted repair the search knows for each function, with no random rewrites.</small></span></label>
           <label class="deep-sweep-repeat"><input id="deepSweepRankCandidates" type="checkbox"><span>CPU constant ranking (experimental)<small>Try random edits with constants closer to the target first when MIPS immediate pairs are available.</small></span></label>
           <label class="deep-sweep-repeat"><input id="deepSweepMaximum" type="checkbox"><span>Maximum throughput<small>Use all detected CPU cores, dedicated candidate generators and a shared compiler pool.</small></span></label>
           <div class="local-search-option-pair"><label class="field"><span>Concurrent compiles (1–256)</span><input id="deepSweepCompileSlots" type="number" min="1" max="256" placeholder="auto"><small>Shared across all search workers. Blank uses the automatic allowance for the selected mode.</small></label><label class="field"><span>Functions at a time (1 or more)</span><input id="deepSweepThreads" type="number" min="1" placeholder="auto"><small>Leave blank for automatic.</small></label></div>
@@ -837,10 +871,6 @@
       </header>
       <div id="crossGameBody" class="pad local-search-body">
         <p class="local-search-intro">Try matching code from your other games and local SDKs. Autopilot pauses while the search runs.</p>
-        <div class="all-games-sweep" id="allGamesSweep">
-          <div class="row"><p class="small muted grow"><b>Fast, every game:</b> try code already matched in one of your games on the identical functions of all your games at once. Exact code only; misses already tried are skipped.</p><button type="button" class="ghost small-btn" id="allGamesSweepRun">Match identical code in all games</button><button type="button" class="ghost small-btn" id="allGamesSweepStop" hidden>Stop</button></div>
-          <div id="allGamesSweepWork" hidden><p id="allGamesSweepStatus" class="small muted" role="status"></p><details class="transfer-technical"><summary>Technical output</summary><pre class="joblog" id="allGamesSweepLog"></pre></details></div>
-        </div>
         <div class="deep-dashboard">
           <div class="transfer-summary" id="crossGameSummary"></div>
           <p class="small muted" id="crossGameEmpty">No searches yet.</p>
@@ -850,6 +880,25 @@
             <progress id="crossGamePhaseBar" class="transfer-phase-bar" max="1" aria-label="Current search stage progress" hidden></progress>
             <p id="crossGameRunStatus" class="small muted" role="status"></p>
             <details class="transfer-technical"><summary>Technical output</summary><p id="crossGameLeadStatus" class="small muted"></p><pre class="joblog" id="crossGameLog"></pre></details>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel local-search-card" id="allGamesSweepPanel" hidden>
+      <header class="panel-head local-search-head">
+        <div class="local-search-title"><h2><button type="button" class="transfer-toggle" id="allGamesSweepToggle" aria-expanded="true" aria-controls="allGamesSweepBody"><span aria-hidden="true" class="transfer-chevron"></span>Matches across all games</button></h2><span class="local-search-state" id="allGamesSweepState" role="status">Ready to search</span></div>
+        <div class="row"><button type="button" class="primary small-btn" id="allGamesSweepRun">Start search</button><button type="button" id="allGamesSweepStop" class="primary small-btn" hidden>Stop</button></div>
+      </header>
+      <div id="allGamesSweepBody" class="pad local-search-body">
+        <p class="local-search-intro">Try code already matched in one of your games on the identical functions of all your games at once. Exact code only; misses already tried are skipped.</p>
+        <div class="deep-dashboard">
+          <div class="transfer-summary" id="allGamesSweepSummary"></div>
+          <p class="small muted" id="allGamesSweepEmpty">No searches yet.</p>
+          <div id="allGamesSweepWork" class="local-search-progress" hidden>
+            <p id="allGamesSweepStatus" class="small muted" role="status"></p>
+            <div id="allGamesSweepActive" class="deep-activity" hidden></div>
+            <details class="transfer-technical"><summary>Technical output</summary><pre class="joblog" id="allGamesSweepLog"></pre></details>
           </div>
         </div>
       </div>
@@ -1113,6 +1162,7 @@
               </div>
               <div class="repository-publish" id="repositoryPublish" hidden>
                 <p class="small muted" id="repositoryPushState" role="status">Choose a linked Git checkout to see unpushed commits.</p>
+                <p class="small" id="repositoryOriginRow" hidden>GitHub repository: <a class="link" id="repositoryOriginLink" href="" target="_blank" rel="noopener noreferrer"></a></p>
                 <button class="ghost small-btn" type="button" id="repositoryUnpushedDetails" hidden>Unpushed commits</button>
                 <p class="small muted" id="repositoryPushBasis"></p>
                 <div class="row"><button class="primary small-btn" type="button" id="repositoryPushGo" disabled>Push commits to origin</button><button class="ghost small-btn" type="button" id="repositoryPullGo" disabled>Review pull from origin</button><button class="ghost small-btn" type="button" id="repositoryPushStop" hidden>Stop</button></div>
@@ -1515,6 +1565,7 @@
 <script defer src="/assets/js/rom-explorer.js"></script>
 <script defer src="/assets/js/asset-agents.js"></script>
 <script defer src="/assets/js/port.js"></script>
+<script defer src="/assets/js/touch.js"></script>
 <script defer src="/assets/js/boundary-repairs.js"></script>
 <script defer src="/assets/js/repository-setup.js"></script>
 <script defer src="/assets/js/repository-push.js"></script>

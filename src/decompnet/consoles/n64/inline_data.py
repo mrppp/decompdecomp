@@ -212,11 +212,12 @@ def _stack_padding(image, ranges):
 def _leading_code_pointer_tables(image, ranges):
     """Recognize address tables at text starts before a framed function.
 
-    A code scanner can begin at a table of pointers into another loaded code
-    range, treating their high bytes as loads from address zero. Require several
-    distinct, aligned destinations in other known code and a following frame.
+    Destinations can be in the same mapped code range (for example a switch
+    table placed before the program entry). Never consume a directly entered
+    word, and require same-range destinations to lie beyond the whole table.
     """
     from ...arch.mips import is_frame
+    from ...arch.mips_references import references
 
     for start, end, base in ranges:
         if start % 4 or start + 20 > min(end, len(image)):
@@ -225,8 +226,7 @@ def _leading_code_pointer_tables(image, ranges):
         values = set()
         while at + 4 <= min(end, len(image)) and at - start < 1024:
             word = int.from_bytes(image[at:at+4], 'big')
-            if word % 4 or not any(other != start and v <= word < v + hi - other
-                                   for other, hi, v in ranges):
+            if word % 4 or not any(v <= word < v + hi - lo for lo, hi, v in ranges):
                 break
             values.add(word)
             at += 4
@@ -234,7 +234,14 @@ def _leading_code_pointer_tables(image, ranges):
             continue
         if image[at:at+4] == bytes(4):
             at += 4
-        if at + 4 <= min(end, len(image)) and is_frame(int.from_bytes(image[at:at+4], 'big')):
+        if at + 4 > min(end, len(image)) or not is_frame(int.from_bytes(image[at:at+4], 'big')):
+            continue
+        if any(base <= word < base+at-start+4 for word in values):
+            continue
+        entered = any(base <= dest < base+at-start and kind in ('call', 'branch')
+                      for lo, hi, vram in ranges
+                      for dest, _, kind in references(image, lo, min(hi, len(image)), vram))
+        if not entered:
             yield start, at
 
 
@@ -343,6 +350,61 @@ def _unentered_call_fragments(image, ranges):
                             for source in calls[entry]) >= 2):
                 yield at, at+12
                 break
+
+def _unentered_leaf_call_prefixes(image, ranges):
+    """A dead call after a return can falsely enter a closed leaf's interior."""
+    from ...arch.mips import is_frame
+    from ...arch.mips_code_recovery import called_extent, leaf_extent
+    from ...arch.mips_references import references
+
+    candidates = []
+    for lo, hi, base in ranges:
+        for match in re.finditer(rb'\x03\xe0\x00\x08....', image[lo:min(hi, len(image))], re.S):
+            at = lo + match.end()
+            if at % 4 or at + 16 > min(hi, len(image)):
+                continue
+            restore = int.from_bytes(image[at-4:at], 'big')
+            if restore >> 16 != 0x27bd or not 0 < (restore & 0xffff) <= 0x400:
+                continue
+            first, second, call, frame = struct.unpack_from('>4I', image, at)
+            if first >> 26 == second >> 26 == 33 and call >> 26 == 3 and is_frame(frame):
+                candidates.append((lo, hi, base, at, call))
+    if not candidates:
+        return
+    entries, calls, sources_by_target = set(), {}, {}
+    for lo, hi, base in ranges:
+        for target, source, kind in references(image, lo, min(hi, len(image)), base):
+            entries.add(target)
+            sources_by_target.setdefault(target, set()).add(source)
+            if kind == 'call':
+                calls.setdefault(target, set()).add(source)
+    for lo, hi, base, at, call in candidates:
+        address = base + at - lo
+        if (not called_extent(image, at+12, min(hi, len(image)), address+12, cpu='vr4300')
+                or any(address+i in entries or (address+i).to_bytes(4, 'big') in image for i in (0, 4, 8))
+                or any(sum(a <= at+i < b for a, b, _ in ranges) != 1 for i in (0, 4, 8))
+                or any(sum(v <= address+i < v+b-a for a, b, v in ranges) != 1 for i in (0, 4, 8))):
+            continue
+        target = ((address+12) & 0xf0000000) | ((call & 0x3ffffff) << 2)
+        if (target.to_bytes(4, 'big') in image
+                or any(source != at+8 for source in sources_by_target.get(target, ()))):
+            continue
+        owners = [(a, b, v) for a, b, v in ranges if v <= target < v+b-a]
+        if len(owners) != 1:
+            continue
+        a, b, v = owners[0]
+        target_offset = a + target - v
+        for entry, sources in calls.items():
+            if not v <= entry < target or target-entry > 0x1000 or len(sources) < 2:
+                continue
+            start = a + entry - v
+            size = leaf_extent(image, start, min(b, len(image)), entry, cpu='vr4300')
+            if (size and start < target_offset < start+size
+                    and sum(not start <= source < start+size and not at <= source < at+12
+                            for source in sources) >= 2):
+                yield at, at+12
+                break
+
 
 def _unentered_invalid_jump_prefixes(image, ranges):
     """A text range can begin with data before an independently closed frame."""
@@ -457,13 +519,42 @@ def unentered_rsp_markers(image, ranges):
         yield at, at+4
 
 
+def unentered_audio_rsp_padding(image, ranges):
+    """An unentered word after a return immediately before verified RSP audio text."""
+    from ...arch.mips_references import references
+    from .rsp_prefix import audio_spans
+
+    candidates = {}
+    for start, _ in audio_spans(image):
+        at = start-4
+        if at < 8 or image[at-8:at] != bytes.fromhex('03e0000800000000'):
+            continue
+        owners = [(lo, hi, base) for lo, hi, base in ranges if lo <= at and at+4 <= hi]
+        if len(owners) != 1:
+            continue
+        lo, _, base = owners[0]
+        address = base+at-lo
+        if (sum(v <= address < v+hi-lo for lo, hi, v in ranges) != 1
+                or address.to_bytes(4, 'big') in image):
+            continue
+        candidates[address] = at
+    if not candidates:
+        return
+    for lo, hi, base in ranges:
+        for target, _, _ in references(image, lo, min(hi, len(image)), base):
+            candidates.pop(target, None)
+    for at in candidates.values():
+        yield at, at+4
+
+
 def apply(config, image, log=print):
     """Split mapped text subsegments at verified inline data boundaries."""
     code = split.code_ranges(config)
     regions = sorted([*spans(image), *_startup_padding(image, code), *_stack_padding(image, code),
                       *_leading_code_pointer_tables(image, code), *_unentered_call_words(image, code),
                       *_unentered_invalid_jump_prefixes(image, code), *_unentered_call_fragments(image, code),
-                      *unentered_rsp_markers(image, code),
+                      *_unentered_leaf_call_prefixes(image, code),
+                      *unentered_rsp_markers(image, code), *unentered_audio_rsp_padding(image, code),
                       *_unentered_source_fragments(image, code)])
     if not regions:
         return

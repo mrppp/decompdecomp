@@ -33,6 +33,7 @@ from .. import arch, similarity
 from ..elfobj import MASKS_BY_ARCH, Reloc, mask_relocs
 from ..network import NetworkError
 from ..project import compiler_for
+from ..read_cache import ReadPending
 from ..repair_feedback import inherit_capture_policy, without_capture
 from .purpose_work import Executor
 
@@ -1128,7 +1129,7 @@ class Twins:
         if not fork and getattr(job, 'cross_exhaustive', False) and slug not in self.net.links:
             self._refresh_overlay_metadata(proj, job)
         report(job, 'Reading the local verified-match library')
-        others = list(shared_reuse.compatible(self.net, proj))
+        others = list(shared_reuse.compatible(self.net, proj, donor_slug=getattr(job, 'donor_slug', '') or None))
         archived = self.net.match_library.reuse(self, proj, job) if hasattr(self.net, "match_library") else 0
         if fork:
             matched = archived
@@ -1235,13 +1236,13 @@ class Twins:
                     if bounded and exhausted(job):
                         break
                     fanout.submit(b_id, functools.partial(self._rom_trial, agent, proj, other, a, pa, b_id, mine,
-                                                          source_symbols, target_symbols, header, job))
+                                                          source_symbols, target_symbols, header, job, fanout))
                 else:
                     continue
                 break
         return matched + fanout.matched
 
-    def _rom_trial(self, agent, proj, other, a, pa, b_id, mine, source_symbols, target_symbols, header, job):
+    def _rom_trial(self, agent, proj, other, a, pa, b_id, mine, source_symbols, target_symbols, header, job, fanout=None):
         """One same-code candidate from a ROM donor on one function; 1 if it matched."""
         from .cross_fanout import count
         from .cross_game_progress import report
@@ -1264,13 +1265,18 @@ class Twins:
         count(job, cross_tried=1, **({'reuse_attempts': 1} if bounded else {}))
         report(job, 'Compiling candidate', game=other['name'], function=b['name'], donor=a['name'])
         outcome, why = self._attempt_twin(agent, proj, a, b, source, origin=f" in {other['name']}", mapping=names)
-        with self.net.project_store(proj['id']).tx() as db:
-            db.execute("INSERT INTO cross_game_attempts(project_id,function_id,source_project_id,"
-                       "source_function_id,outcome,reason,created_at) VALUES(?,?,?,?,?,?,?)",
-                       (proj["id"], b_id, other["id"], a["function_id"], outcome, why[:WHY_CHARS], time.time()))
-            if outcome == "miss":
-                db.execute("INSERT OR REPLACE INTO twin_misses(function_id, source_hash, project_id, at, why) "
-                           "VALUES(?,?,?,?,?)", (b_id, self._miss_key(source), proj["id"], time.time(), why))
+        now = time.time()
+        attempt_row = (proj["id"], b_id, other["id"], a["function_id"], outcome, why[:WHY_CHARS], now)
+        miss_row = (b_id, self._miss_key(source), proj["id"], now, why) if outcome == "miss" else None
+        if fanout is not None:
+            fanout.record_attempt(self.net.project_store(proj['id']), attempt_row, miss_row)
+        else:
+            with self.net.project_store(proj['id']).tx() as db:
+                db.execute("INSERT INTO cross_game_attempts(project_id,function_id,source_project_id,"
+                           "source_function_id,outcome,reason,created_at) VALUES(?,?,?,?,?,?,?)", attempt_row)
+                if miss_row is not None:
+                    db.execute("INSERT OR REPLACE INTO twin_misses(function_id, source_hash, project_id, at, why) "
+                               "VALUES(?,?,?,?,?)", miss_row)
         if outcome != "match":
             return 0
         count(job, cross_matched=1, **({'reuse_matched': 1, 'reuse_bytes': b["size"]} if bounded else {}))
@@ -1810,13 +1816,10 @@ class Twins:
                     agent, proj, a, b, source, origin=f" in {other['name']}", mapping=names)
                 if fallback == 'match' or not why:
                     outcome, why = fallback, detail
-            with self.net.project_store(proj['id']).tx() as db:
-                db.execute("INSERT INTO cross_game_attempts(project_id,function_id,source_project_id,"
-                           "source_function_id,outcome,reason,created_at) VALUES(?,?,?,?,?,?,?)",
-                           (proj["id"], b_id, other["id"], a["id"], outcome, why[:WHY_CHARS], time.time()))
-                if fallback == "miss":
-                    db.execute("INSERT OR REPLACE INTO twin_misses(function_id,source_hash,project_id,at,why) "
-                               "VALUES(?,?,?,?,?)", (b_id, self._miss_key(source), proj["id"], time.time(), detail))
+            now = time.time()
+            attempt_row = (proj["id"], b_id, other["id"], a["id"], outcome, why[:WHY_CHARS], now)
+            miss_row = (b_id, self._miss_key(source), proj["id"], now, detail) if fallback == "miss" else None
+            fanout.record_attempt(self.net.project_store(proj['id']), attempt_row, miss_row)
             if outcome != "match":
                 return 0
             count(job, cross_matched=1, **({'reuse_matched': 1, 'reuse_bytes': b["size"]} if bounded else {}))
@@ -1960,7 +1963,7 @@ class Twins:
                 # Saved files follow through the progress watcher, as for autopilot's drafts: syncing them before and
                 # after each try took most of a try's time on a big game.
                 res = self.net.try_quietly(agent, proj, b, note + source, synchronize=False)
-        except NetworkError as e:
+        except (NetworkError, ReadPending) as e:
             log.info("twins: %s from %s: %s", b["name"], a["name"], str(e)[:WHY_CHARS])
             return "skip", ""
         if feedback is not None:

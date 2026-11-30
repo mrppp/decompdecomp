@@ -1,7 +1,9 @@
 """User-requested, bounded searches of one saved candidate, using the ordinary permuter judges.
 
 The finite local candidate list can be visited completely. Random C rewriting has no finite exhaustive
-search space, so time/variant limits and cancellation always remain explicit.
+search space, so time/variant limits and cancellation always remain explicit. `all_repairs` is the one exception:
+it skips random rewriting and lifts the limits (to ALL_REPAIRS_MINUTES / ALL_REPAIRS_VARIANTS), so the search ends
+when the targeted repairs run out.
 """
 import copy
 import hashlib
@@ -58,6 +60,9 @@ RANDOM_TRIAL_WINDOW = 64
 DRAFT_RESTART_TRIALS = 24  # candidates a stalled function's draft chain may judge in one search
 RANDOM_SECONDS_WINDOW = 30
 LOCAL_PAUSES = {'phase_budget', 'burst_budget'}
+# "Try every known repair": no random rewrites, and limits only as a guard against a search that never ends
+ALL_REPAIRS_MINUTES = 24 * 60
+ALL_REPAIRS_VARIANTS = 100_000_000
 BOUNDED_RUN = 40  # an allowance below this many compiles is a handoff's: Search.local_reserve
 # A function that comes back to the deep search again and again with no improvement (deep_sweep records its
 # `stalled_passes`) gets a wider pair search: each such pass adds STALL_STEP of the base width, at most STALL_MAX
@@ -686,7 +691,7 @@ class Search(Permuter):
                 proposals = result + proposals  # linked-case zero-bound labels go before the rest
             else:
                 proposals += result
-        proposals = restored + loop_shapes + proposals
+        proposals = repair_ranking.round_robin_pairs(restored + loop_shapes + proposals)
         return proposals, loop_shapes
 
     def operand_order_pass(self, agent, proj, fn, best, fork):
@@ -1820,7 +1825,10 @@ class Search(Permuter):
                 dispatch_prefix=[c for family,c in progressed if family in {'effectful_dispatch_specialization','narrow_snapshot_branches'}][:4]
                 cross_prefix = [c for family,c in progressed if family in cross_function_repairs.FAMILIES]
                 residual_prefix = [c for family,c in progressed if family in residual_trials.FAMILIES]
-                queue = list(dict.fromkeys(residual_prefix+cross_prefix+frame_prefix+complete+dispatch_prefix+[c for _,c in progressed]))
+                pinned = list(dict.fromkeys(residual_prefix+cross_prefix+frame_prefix+complete+dispatch_prefix))
+                pinned_set = set(pinned)
+                body = repair_ranking.round_robin([c for _,c in progressed if c not in pinned_set], labels)
+                queue = list(dict.fromkeys(pinned+body))
                 priority = repair_ranking.evidence_priority(rank_rows)
                 queue.sort(key=lambda candidate: priority.get(labels.get(candidate), len(priority)))
                 if loan:queue=feedback.continuation(source,queue,labels,self.local_seen)
@@ -2410,11 +2418,13 @@ def run(net, slug, name, minutes, max_variants, log, *args, **kwargs):
     return result
 
 
-def _full_run(net, slug, name, minutes, max_variants, log, compiler_profiles=1, threads_per_function=1, maximum_throughput=False, compile_slots=0, *, expanded_budget=False, rank_candidates=False):
+def _full_run(net, slug, name, minutes, max_variants, log, compiler_profiles=1, threads_per_function=1, maximum_throughput=False, compile_slots=0, *, expanded_budget=False, rank_candidates=False, all_repairs=False):
     from .deep_profiles import validate as validate_profiles
     from .deep_sweep import looking
 
     validate_profiles(compiler_profiles)
+    if all_repairs:
+        minutes, max_variants, expanded_budget = ALL_REPAIRS_MINUTES, ALL_REPAIRS_VARIANTS, True
     if not expanded_budget:
         validate_limits(minutes, max_variants)
     deep_throughput.options(maximum_throughput, compile_slots)
@@ -2485,6 +2495,8 @@ def _full_run(net, slug, name, minutes, max_variants, log, compiler_profiles=1, 
                                 'reason': 'Matched from a same-game twin' if outcome == 'match' else 'Candidate limit reached',
                                 'throughput': pool.metrics.snapshot()}
         order = {'rank_candidates': True} if rank_candidates else {}
+        if all_repairs:
+            order['all_repairs'] = True
         remaining = max_variants - tried_twin
         if proj is not None and remaining > 1 and twins.has_open_deep_twin(proj, fn):
             remaining -= 1  # Reserve a destination compile if this draft improves.
@@ -2524,7 +2536,7 @@ def _full_run(net, slug, name, minutes, max_variants, log, compiler_profiles=1, 
 @buffered
 @batched
 @claim_stalls.snapshot_rules  # one function's search is one operation: its lane fingerprints the repair code once
-def _run(net, slug, name, minutes, max_variants, log, compiler_profiles=1, *, lane=None, rank_candidates=False):
+def _run(net, slug, name, minutes, max_variants, log, compiler_profiles=1, *, lane=None, rank_candidates=False, all_repairs=False):
     """Visit the supported local repairs, then spend the remaining budget on random permutations."""
     proj, fn = validate_function(net, slug, name)
     sweeps = getattr(net, 'deep_sweeps', None) if lane is None else None
@@ -2563,7 +2575,7 @@ def _run(net, slug, name, minutes, max_variants, log, compiler_profiles=1, *, la
     state = State()
     # Issuing local credentials rotates the token. Concurrent searches must not
     # invalidate each other or the background permuter, even outside rooms.
-    agent, _ = net.local_agent(f'permuter-{fn["id"]}'+(f'-lane-{lane.index}' if lane is not None else ''))
+    agent, _ = net.local_agent('permuter')
     reason = 'Current candidate families finished'
     resume_local = False
     if slug in net.links:
@@ -2574,7 +2586,8 @@ def _run(net, slug, name, minutes, max_variants, log, compiler_profiles=1, *, la
     if warning:
         log('Compiler preflight (advisory): '+warning)
     log(f'Searching {name}: {minutes} minutes, up to {max_variants:,} compiled candidates. Checking the saved baseline first.')
-    log('Targeted repairs run first. A bounded random probe continues while it finds improvements.')
+    log('Trying every known repair; random rewrites are off.' if all_repairs else
+        'Targeted repairs run first. A bounded random probe continues while it finds improvements.')
     from .source_diagnostics import hints
     source = _candidate_source(fn, fn['best_score'])
     for hint in hints(source, name, fn['asm'], proj['arch'], repair_ranking.evidence(net, fn['id'], agent.id)):
@@ -2735,6 +2748,8 @@ def _run(net, slug, name, minutes, max_variants, log, compiler_profiles=1, *, la
                         remaining_trials = search.limit - search.tested
                         local_deadline = search.deadline - min(RANDOM_SECONDS_WINDOW, remaining / 4)
                         local_trials = max(1, remaining_trials - min(RANDOM_TRIAL_WINDOW, max(1, remaining_trials // 4)))
+                        if all_repairs:  # no random probe to save time for
+                            local_deadline, local_trials = None, max(1, remaining_trials)
                         best, _ = search.local_repairs(agent, proj, net._function(name, slug), baseline, fork,
                                                        max_trials=local_trials, phase_deadline=local_deadline)
                         resume_local = search.local_status.get('reason') in LOCAL_PAUSES
@@ -2745,7 +2760,9 @@ def _run(net, slug, name, minutes, max_variants, log, compiler_profiles=1, *, la
                             reason = 'Matched'
                 finally:
                     search._let_go(agent, fn)
-            if reason not in ('Matched', 'Exact diagnostic needs ordinary review', PROFILE_LEAD):
+            if all_repairs and reason not in ('Matched', 'Exact diagnostic needs ordinary review', PROFILE_LEAD):
+                reason = 'Every known repair tried'
+            elif reason not in ('Matched', 'Exact diagnostic needs ordinary review', PROFILE_LEAD):
                 search.check()
                 search.phase = 'random rewrites'
                 if (getattr(search, 'register_focus', False) and search.winner_diff
