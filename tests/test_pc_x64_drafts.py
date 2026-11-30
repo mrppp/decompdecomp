@@ -186,9 +186,10 @@ def test_recompiled_leaves_byte_match_the_hand_verified_shapes(tmp_path, monkeyp
         obj = (tmp_path / "t.obj").read_bytes()
         sections = struct.unpack_from("<H", obj, 2)[0]
         headers = [obj[20 + 40 * i:60 + 40 * i] for i in range(sections)]
-        text = next(h for h in headers if h[:8].rstrip(b"\0") == b".text")
+        text = next(h for h in headers if h[:8].split(b"\0", 1)[0].startswith(b".text"))
         raw = struct.unpack_from("<I", text, 16)[0]
         code = obj[struct.unpack_from("<I", text, 20)[0]:][:raw]
         assert code.startswith(bytes.fromhex(expected)), source
-        assert "return" in "".join(drafts_x64.exact(bytes.fromhex(expected), AT, []))
+        shapes = drafts_x64.exact(bytes.fromhex(expected), AT, [])
+        assert shapes and "return" in "".join(part for draft in shapes for part in draft)
     wine.stop(prefix)
