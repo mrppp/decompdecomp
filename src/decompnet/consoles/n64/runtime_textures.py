@@ -12,10 +12,14 @@ def observe(image, rom, expected_sha1, *, log=lambda _: None, progress=lambda _:
     """Return assets backed by captured RAM and unique bytes in the analysis image."""
     from decompassets.n64 import (
         runtime_audio,
+        runtime_lz30_models,
+        runtime_lz30_textures,
         runtime_packed_graphics,
         runtime_ptr_audio,
+        runtime_repeated_models,
         runtime_ring12_indexed,
         runtime_ring12_local_models,
+        runtime_rnc_tiled,
         runtime_textures,
     )
 
@@ -130,7 +134,8 @@ def observe(image, rom, expected_sha1, *, log=lambda _: None, progress=lambda _:
                 end = scene['vis']
                 late = {vi:Path(folder)/f'scene-{vi}.ram' for vi in (end//2,3*end//4,end)}
                 try:
-                    extra = emulator.run(rom,end,inputs=scene['inputs'],dumps=late,timeout=180,expansion_pak=expansion)
+                    extra = emulator.run(rom,end,inputs=scene['inputs'],dumps=late,timeout=180,expansion_pak=expansion,
+                                         controller_pak=scene.get('controller_pak', False))
                 except emulator.EmulatorError as error:
                     raise NetworkError(f'The later-scene observation failed: {error}. Try the controller sequence again.') from error
                 captures = [path.read_bytes() for path in late.values() if path.is_file()]
@@ -281,14 +286,14 @@ def observe(image, rom, expected_sha1, *, log=lambda _: None, progress=lambda _:
                             known.add(marker)
                     if 'texture_count' in merged[key]:
                         merged[key]['texture_count'] = len(previous)
-                elif key in merged and asset.get('layout') in ('runtime-zip-model', 'runtime-erz-model', 'runtime-edl-model', 'runtime-deflate-model', 'runtime-chunked-model', 'runtime-zlib-model', 'runtime-packed-model', 'runtime-variable-lz-model', 'runtime-generated-lz-model', 'runtime-rnc-chunk-model'):
+                elif key in merged and asset.get('layout') in ('runtime-zip-model', 'runtime-erz-model', 'runtime-edl-model', 'runtime-deflate-model', 'runtime-chunked-model', 'runtime-zlib-model', 'runtime-packed-model', 'runtime-variable-lz-model', 'runtime-generated-lz-model', 'runtime-rnc-chunk-model', 'runtime-rnc-f3dlx-model'):
                     previous = merged[key]['meshes']
                     def identity(item, layout=asset['layout']):
                         if layout in ('runtime-zip-model', 'runtime-erz-model'):
                             return item['vertex_offset'], item['commands']
                         if layout == 'runtime-edl-model':
                             return tuple(item['source']), tuple(tuple(face) for face in item['faces'])
-                        if layout in ('runtime-generated-lz-model', 'runtime-rnc-chunk-model'):
+                        if layout in ('runtime-generated-lz-model', 'runtime-rnc-chunk-model', 'runtime-rnc-f3dlx-model'):
                             return item['data'], tuple(tuple(face) for face in item['faces'])
                         if layout == 'runtime-chunked-model':
                             return item['vertex'], item.get('captured', (item['command'], item.get('command_size'))) 
@@ -307,6 +312,14 @@ def observe(image, rom, expected_sha1, *, log=lambda _: None, progress=lambda _:
                     merged[key] = asset
             direct += runtime_ring12_indexed.regions(image, snapshots, check=getattr(log, 'check_cancel', lambda: None))
             direct += runtime_ring12_local_models.regions(image, snapshots, check=getattr(log, 'check_cancel', lambda: None))
+            direct += runtime_repeated_models.regions(image, snapshots,
+                check=getattr(log, 'check_cancel', lambda: None), progress=progress)
+            direct += runtime_lz30_textures.regions(image, snapshots,
+                check=getattr(log, 'check_cancel', lambda: None), progress=progress)
+            direct += runtime_rnc_tiled.regions(image, snapshots,
+                check=getattr(log, 'check_cancel', lambda: None), progress=progress)
+            direct += runtime_lz30_models.regions(image, snapshots,
+                check=getattr(log, 'check_cancel', lambda: None), progress=progress)
             # The idle and scripted runs may see the same texture. Preserve
             # distinct captured palettes while avoiding duplicate map regions.
             unique = {}

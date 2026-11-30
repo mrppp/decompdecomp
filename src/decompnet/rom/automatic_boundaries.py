@@ -626,13 +626,32 @@ def _unentered_invalid_delay_fragments(functions, data, image, console, segments
     if not console.big_endian:
         return functions, set()
     ordered = sorted(functions, key=lambda fn: (owner(fn), fn.rom))
+    # Splat can borrow the next entry's first word as a spurious delay slot,
+    # then split that entry after the shared word. Examine a shortened data
+    # candidate and a joined successor, but retain the original successor
+    # pieces: later repairs still own their labels and instructions.
+    for i in range(1, len(ordered)-2):
+        fn, head, tail = ordered[i:i+3]
+        if (len(fn.lines) < 4 or head.size != 4 or not tail.lines or fn.entry_aliases
+                or not any(_has_delay_slot(fn.lines[j].word) and _has_delay_slot(fn.lines[j+1].word)
+                           for j in range(len(fn.lines)-2))
+                or owner(fn)[0] < 0 or owner(fn) != owner(head) or owner(head) != owner(tail)
+                or fn.rom+fn.size != head.rom+4 or fn.vram+fn.size != head.vram+4
+                or head.rom+4 != tail.rom or head.vram+4 != tail.vram
+                or fn.lines[-1].word != head.lines[0].word or head.vram not in direct_calls):
+            continue
+        ordered[i] = replace(fn, lines=fn.lines[:-1])
+        ordered[i+1] = replace(head, lines=head.lines+tail.lines, labels=head.labels | tail.labels,
+                               entry_aliases={**head.entry_aliases, **tail.entry_aliases})
     candidates = [fn for prev, fn, nxt in zip(ordered, ordered[1:], ordered[2:])
                   if len(prev.lines) >= 2 and len(fn.lines) >= 3 and nxt.lines
-                  and prev.rom+prev.size == fn.rom and fn.rom+fn.size == nxt.rom
+                  and 0 <= fn.rom-(prev.rom+prev.size) <= 8 and fn.rom+fn.size == nxt.rom
+                  and not any(image[prev.rom+prev.size:fn.rom])
                   and prev.lines[-2].word == JR_RA
                   and any(_has_delay_slot(fn.lines[i].word) and _has_delay_slot(fn.lines[i+1].word)
                           for i in range(len(fn.lines)-1))]
-    targets = {address for fn in candidates for address in range(fn.vram, fn.vram+fn.size, 4)}
+    targets = {address for prev, fn in zip(ordered, ordered[1:]) if fn in candidates
+               for address in range(prev.vram+prev.size, fn.vram+fn.size, 4)}
     source_lines = {line.rom for fn in functions for line in fn.lines}
     raw = defaultdict(set)
     if targets:
@@ -644,21 +663,24 @@ def _unentered_invalid_delay_fragments(functions, data, image, console, segments
     removed = set()
     for previous, fn, following in zip(ordered, ordered[1:], ordered[2:]):
         if (fn not in candidates or owner(fn)[0] < 0 or owner(fn) != owner(previous) or owner(fn) != owner(following)
-                or previous.vram+previous.size != fn.vram or fn.vram+fn.size != following.vram
-                or not 12 <= fn.size <= 32 or fn.name != f'func_{fn.vram:08X}' or fn.entry_aliases
+                or fn.vram-(previous.vram+previous.size) != fn.rom-(previous.rom+previous.size)
+                or fn.vram+fn.size != following.vram
+                or not 12 <= fn.size <= 64 or fn.name != f'func_{fn.vram:08X}' or fn.entry_aliases
                 or following.vram not in direct_calls or not any(
                     not fn.rom <= source < fn.rom+fn.size and image[source:source+1] and image[source] >> 2 == 3
                     for source, _ in references.get(following.vram, ()))
                 or any(address in explicit or address in pointers or references.get(address) or raw.get(address)
                        or address in fn.labels or address.to_bytes(4, 'big') in image
-                       for address in range(fn.vram, fn.vram+fn.size, 4))
+                       for address in range(previous.vram+previous.size, fn.vram+fn.size, 4))
                 or any(d.rom is not None and d.rom < fn.rom+fn.size and fn.rom < d.rom+d.size for d in data)
-                or sum(s.rom_start < previous.rom+previous.size+fn.size+following.size
+                or sum(s.rom_start < following.rom+following.size
                        and previous.rom < s.rom_end for s in segments) != 1
-                or sum(s.vram < previous.vram+previous.size+fn.size+following.size
+                or sum(s.vram < following.vram+following.size
                        and previous.vram < s.vram+s.rom_end-s.rom_start for s in segments) != 1):
             continue
         restore = previous.lines[-1].word
+        if not restore and len(previous.lines) >= 3:
+            restore = previous.lines[-3].word  # frame restored just before jr $ra
         if restore >> 16 != 0x27bd or not 0 < (restore & 0xffff) <= 0x400:
             continue
         if image[fn.rom:fn.rom+fn.size] != b''.join(line.word.to_bytes(4, 'big') for line in fn.lines):
@@ -671,6 +693,305 @@ def _unentered_invalid_delay_fragments(functions, data, image, console, segments
         data.append(DataSymbol(f'D_{fn.vram:08X}', fn.vram, fn.rom, fn.size, 'data', boundary_proven=True))
         removed.add(fn.rom)
     return [fn for fn in functions if fn.rom not in removed], removed
+
+
+def _unentered_call_to_closed_loop(functions, data, image, console, segments, owner, explicit,
+                                   pointers, references, direct_calls):
+    """Remove a false post-return call, joining its closed loop without hiding the next frame."""
+    from ..arch.mips_gaps import extent
+    from ..arch.mips_references import references as raw_references
+    from .split import DataSymbol
+
+    if not console.big_endian:
+        return functions, set()
+    by_start = {fn.vram: fn for fn in functions}
+    names = {fn.name for fn in functions}
+    candidates = []
+    for fn in functions:
+        if len(fn.lines) < 5 or fn.lines[-4].word != JR_RA or fn.lines[-2].word >> 26 != 3:
+            continue
+        restore = fn.lines[-3].word
+        if restore >> 16 != 0x27bd or not 0 < (restore & 0xffff) <= 0x400:
+            continue
+        at, call = fn.lines[-2].vram, fn.lines[-2].word
+        target = ((at+4) & 0xf0000000) | ((call & 0x3ffffff) << 2)
+        tail = by_start.get(target)
+        if tail is None or len(tail.lines) < 4:
+            continue
+        head = next((other for other in functions if other.lines and (
+            other.rom+other.size == tail.rom and other.vram+other.size == tail.vram
+            and other.lines[-1].word >> 26 == 3 or
+            other.rom+other.size == tail.rom+4 and other.vram+other.size == tail.vram+4
+            and len(other.lines) >= 2 and other.lines[-2].word >> 26 == 3
+            and other.lines[-1].word == tail.lines[0].word)), None)
+        following = by_start.get(fn.vram+fn.size)
+        if head is not None and following is not None:
+            candidates.append((fn, following, head, tail))
+    targets = {a for fn, _, _, tail in candidates for a in
+               (fn.vram+fn.size-8, fn.vram+fn.size-4, tail.vram, tail.vram+4, tail.vram+8)}
+    sources = {line.rom for fn in functions for line in fn.lines}
+    raw = defaultdict(set)
+    if targets:
+        for segment in segments:
+            for target, source, kind in raw_references(
+                    image, segment.rom_start, min(segment.rom_end, len(image)), segment.vram):
+                if target in targets and source in sources:
+                    raw[target].add(source)
+    changes, removed = {}, set()
+    for fn, following, head, tail in candidates:
+        original_head = head
+        if head.rom+head.size == tail.rom+4:
+            head = replace(head, lines=head.lines[:-1], labels={a for a in head.labels if a < tail.vram})
+        prefix, prefix_rom = fn.vram+fn.size-8, fn.rom+fn.size-8
+        entry = tail.vram+12
+        if (any(id(f) in changes for f in (fn, original_head, tail)) or owner(fn)[0] < 0
+                or owner(fn) != owner(following) or owner(head)[0] < 0 or owner(head) != owner(tail)
+                or fn.rom+fn.size != following.rom or following.vram not in direct_calls
+                or not any(not prefix_rom <= source < prefix_rom+8 for source, _ in references.get(following.vram, ()))
+                or tail.name != f'func_{tail.vram:08X}' or tail.entry_aliases or f'func_{entry:08X}' in names
+                or tail.lines[0].word != 0 or tail.lines[1].word >> 26 != 2 or tail.lines[2].word != 0
+                or not is_frame(tail.lines[3].word)
+                or any(address in explicit or address in pointers or references.get(address) or raw.get(address)
+                       or address in fn.labels or address in fn.entry_aliases or address.to_bytes(4, 'big') in image
+                       for address in (prefix, prefix+4))
+                or any(address in explicit or address in pointers or address.to_bytes(4, 'big') in image
+                       or any(source != prefix_rom for source, _ in references.get(address, ()))
+                       or any(source != prefix_rom for source in raw.get(address, ()))
+                       for address in (tail.vram, tail.vram+4, tail.vram+8))
+                or any(address in tail.labels or address in original_head.labels
+                       or address in original_head.entry_aliases
+                       for address in (tail.vram, tail.vram+4, tail.vram+8))
+                or any(d.rom is not None and (d.rom < prefix_rom+8 and prefix_rom < d.rom+d.size
+                       or d.rom < tail.rom+12 and tail.rom < d.rom+d.size) for d in data)):
+            continue
+        if any(sum(s.rom_start < f.rom+f.size and f.rom < s.rom_end for s in segments) != 1
+               or sum(s.vram < f.vram+f.size and f.vram < s.vram+s.rom_end-s.rom_start for s in segments) != 1
+               for f in (fn, following, head, tail)):
+            continue
+        if any(image[f.rom:f.rom+f.size] != b''.join(line.word.to_bytes(4, 'big') for line in f.lines)
+               for f in (fn, following, head, tail)):
+            continue
+        if called_extent(image, following.rom, following.rom+following.size, following.vram,
+                         big_endian=True, cpu=console.cpu_variant, asm_check=console.asm_reason) != following.size:
+            continue
+        if called_extent(image, tail.rom+12, tail.rom+tail.size, entry,
+                         big_endian=True, cpu=console.cpu_variant, asm_check=console.asm_reason) != tail.size-12:
+            continue
+        starts = [i+2 for i in range(len(head.lines)-4) if head.lines[i].word == JR_RA
+                  and head.lines[i+1].word >> 16 == 0x27bd
+                  and 0 < (head.lines[i+1].word & 0xffff) <= 0x400
+                  and is_frame(head.lines[i+4].word)]
+        if not starts:
+            continue
+        start = starts[-1]
+        loop_vram, loop_rom = head.vram+start*4, head.rom+start*4
+        if f'func_{loop_vram:08X}' in names or loop_vram in head.entry_aliases:
+            continue
+        flow = extent(image, loop_rom, tail.rom+12, loop_vram, 'big', console.cpu_variant)
+        if (not flow['flow_bounded'] or flow['return_sites'] or flow['jump_tables']
+                or flow['extent_bytes'] != head.size-start*4+12):
+            continue
+        changes[id(fn)] = replace(fn, lines=fn.lines[:-2], labels={a for a in fn.labels if a < prefix})
+        first = replace(head, lines=head.lines[:start], labels={a for a in head.labels if a < loop_vram},
+                        entry_aliases={a: n for a, n in head.entry_aliases.items() if a < loop_vram})
+        loop = replace(head, name=f'func_{loop_vram:08X}', vram=loop_vram, rom=loop_rom,
+                       lines=head.lines[start:]+tail.lines[:3], labels={a for a in head.labels if a >= loop_vram},
+                       entry_aliases={a: n for a, n in head.entry_aliases.items() if a >= loop_vram})
+        changes[id(original_head)] = [first, loop]
+        changes[id(tail)] = replace(tail, name=f'func_{entry:08X}', vram=entry, rom=tail.rom+12,
+                                     lines=tail.lines[3:], labels={a for a in tail.labels if a >= entry})
+        data.append(DataSymbol(f'D_{prefix:08X}', prefix, prefix_rom, 8, 'data', boundary_proven=True))
+        removed.add(prefix_rom)
+    result = []
+    for fn in functions:
+        item = changes.get(id(fn), fn)
+        result.extend(item if isinstance(item, list) else [item])
+    return result, removed
+
+
+def _unentered_call_before_frame(functions, data, image, console, segments, owner, explicit, pointers, references,
+                                  *, check=lambda: None):
+    """Recover a closed frame split by an unentered call before another frame."""
+    from ..arch.mips_references import references as raw_references
+    from .split import DataSymbol
+
+    if not console.big_endian:
+        return functions, set()
+    by_start = {fn.vram: fn for fn in functions}
+    names = {fn.name for fn in functions}
+    candidates = []
+    for fn in functions:
+        for i in range(2, len(fn.lines)-2):
+            if (fn.lines[i-2].word != JR_RA or fn.lines[i-1].word >> 16 != 0x27bd
+                    or not 0 < (fn.lines[i-1].word & 0xffff) <= 0x400
+                    or fn.lines[i].word >> 26 != 35 or fn.lines[i+1].word >> 26 != 3
+                    or not is_frame(fn.lines[i+2].word)):
+                continue
+            at, call = fn.lines[i+1].vram, fn.lines[i+1].word
+            target = ((at+4) & 0xf0000000) | ((call & 0x3ffffff) << 2)
+            tail = by_start.get(target)
+            if tail is None or not tail.lines:
+                continue
+            head = next((other for other in functions if other.lines and (
+                other.rom+other.size == tail.rom and other.vram+other.size == tail.vram
+                and other.lines[-1].word >> 26 == 3 or
+                other.rom+other.size == tail.rom+4 and other.vram+other.size == tail.vram+4
+                and len(other.lines) >= 2 and other.lines[-2].word >> 26 == 3
+                and other.lines[-1].word == tail.lines[0].word)), None)
+            if head is not None:
+                candidates.append((fn, i, head, tail))
+    if not candidates:
+        return functions, set()
+    source_lines = {line.rom for fn in functions for line in fn.lines}
+    raw = defaultdict(set)
+    for segment in segments:
+        for target, source, kind in raw_references(
+                image, segment.rom_start, min(segment.rom_end, len(image)), segment.vram):
+            if source in source_lines:
+                raw[target].add((source, kind))
+    changes, removed = {}, set()
+    for fn, index, original_head, tail in candidates:
+        check()
+        prefix, prefix_rom = fn.vram+4*index, fn.rom+4*index
+        following = prefix+8
+        head = original_head
+        if head.rom+head.size == tail.rom+4:
+            head = replace(head, lines=head.lines[:-1], labels={a for a in head.labels if a < tail.vram})
+        end = tail.vram+tail.size
+        if (any(id(f) in changes for f in (fn, original_head, tail))
+                or owner(fn)[0] < 0 or owner(head)[0] < 0 or owner(head) != owner(tail)
+                or f'func_{following:08X}' in names or head.entry_aliases or tail.entry_aliases
+                or any(a in fn.labels or a in fn.entry_aliases or a in explicit or a in pointers
+                       or references.get(a) or raw.get(a) or a.to_bytes(4, 'big') in image
+                       for a in (prefix, prefix+4))
+                or any(a in explicit or a in pointers or a in original_head.entry_aliases
+                       or a in original_head.labels for a in range(tail.vram, end, 4))
+                or any(d.rom is not None and (d.rom < prefix_rom+8 and prefix_rom < d.rom+d.size
+                       or d.rom < tail.rom+tail.size and tail.rom < d.rom+d.size) for d in data)):
+            continue
+        if any(sum(s.rom_start < f.rom+f.size and f.rom < s.rom_end for s in segments) != 1
+               or sum(s.vram < f.vram+f.size and f.vram < s.vram+s.rom_end-s.rom_start for s in segments) != 1
+               for f in (fn, head, tail)):
+            continue
+        if any(image[f.rom:f.rom+f.size] != b''.join(line.word.to_bytes(4, 'big') for line in f.lines)
+               for f in (fn, head, tail)):
+            continue
+        if (called_extent(image, prefix_rom+8, fn.rom+fn.size, following, big_endian=True,
+                          cpu=console.cpu_variant, asm_check=console.asm_reason) != fn.size-4*(index+2)
+                or called_extent(image, head.rom, tail.rom+tail.size, head.vram, big_endian=True,
+                                 cpu=console.cpu_variant, asm_check=console.asm_reason) != head.size+tail.size):
+            continue
+        callers = {source for source, kind in raw.get(head.vram, ()) if kind == 'call'
+                   and not head.rom <= source < tail.rom+tail.size and source != prefix_rom+4}
+        if len(callers) < 2:
+            continue
+        if any(not head.rom <= source < tail.rom+tail.size and source != prefix_rom+4
+               for address in range(tail.vram, end, 4) for source, _ in raw.get(address, ())):
+            continue
+        if any(not head.rom <= source < tail.rom+tail.size and source != prefix_rom+4
+               for address in range(tail.vram, end, 4) for source, _ in references.get(address, ())):
+            continue
+        # Literal words in compressed payload are not addresses. Require a
+        # complete decoded record outside code, and check its decoded words too.
+        safe = True
+        for offset, (word,) in enumerate(struct.iter_unpack('>I', image[:len(image)//4*4])):
+            if not tail.vram <= word < end or word % 4:
+                continue
+            offset *= 4
+            if any(s.rom_start < offset+4 and offset < s.rom_end for s in segments):
+                safe = False
+                break
+            packed = console.import_encoded_payload(image, offset, check=check)
+            if packed is None:
+                safe = False
+                break
+            lo, hi, decoded = packed
+            if (not (lo <= offset and offset+4 <= hi)
+                    or any(s.rom_start < hi and lo < s.rom_end for s in segments)
+                    or any(tail.vram <= value < end and value % 4 == 0
+                           for (value,) in struct.iter_unpack('>I', decoded[:len(decoded)//4*4]))):
+                safe = False
+                break
+        if not safe:
+            continue
+        split = index+2
+        before = replace(fn, lines=fn.lines[:index], labels={a for a in fn.labels if a < prefix},
+                         entry_aliases={a: n for a, n in fn.entry_aliases.items() if a < prefix})
+        after = replace(fn, name=f'func_{following:08X}', vram=following, rom=prefix_rom+8,
+                        lines=fn.lines[split:], labels={a for a in fn.labels if a >= following},
+                        entry_aliases={a: n for a, n in fn.entry_aliases.items() if a >= following})
+        combined = replace(head, lines=head.lines+tail.lines, labels=head.labels | tail.labels)
+        changes[id(fn)] = [before, after]
+        changes[id(original_head)] = combined
+        changes[id(tail)] = []
+        data.append(DataSymbol(f'D_{prefix:08X}', prefix, prefix_rom, 8, 'data', boundary_proven=True))
+        removed.add(prefix_rom)
+    result = []
+    for fn in functions:
+        item = changes.get(id(fn), fn)
+        result.extend(item if isinstance(item, list) else [item])
+    return result, removed
+
+
+def _coprocessor_overlay_fragments(functions, data, image, console, segments, owner, explicit, pointers, references):
+    """Preserve proven coprocessor vector fragments without hiding CPU entries."""
+    from ..arch.mips_references import references as raw_references
+    from .split import DataSymbol
+
+    if not console.big_endian:
+        return functions, set()
+    overlays = list(console.import_coprocessor_overlays(image))
+    candidates = []
+    for fn in functions:
+        if (not 8 <= fn.size <= 64 or fn.size % 4 or fn.name != f'func_{fn.vram:08X}'
+                or fn.entry_aliases or any(line.word >> 26 not in (0x32, 0x3a) for line in fn.lines)):
+            continue
+        spans = [span for span in overlays if span[2] <= fn.rom and fn.rom+fn.size <= span[3]]
+        if len(spans) == 1:
+            candidates.append((fn, spans[0]))
+    if not candidates:
+        return functions, set()
+    targets = {address for fn, _ in candidates for address in range(fn.vram, fn.vram+fn.size, 4)}
+    source_lines = {line.rom for fn in functions for line in fn.lines}
+    raw = defaultdict(set)
+    for segment in segments:
+        for target, source, kind in raw_references(
+                image, segment.rom_start, min(segment.rom_end, len(image)), segment.vram):
+            if target in targets:
+                raw[target].add(source)
+    removed = set()
+    for fn, (source_lo, source_hi, overlay_lo, _) in candidates:
+        if (owner(fn)[0] < 0 or any(a in explicit or a in pointers or a in fn.entry_aliases
+                or a.to_bytes(4, 'big') in image
+                or any(not (source_lo <= source < source_hi and source not in source_lines)
+                       for source, _ in references.get(a, ()))
+                or any(not (source_lo <= source < source_hi and source not in source_lines)
+                       for source in raw.get(a, ()))
+                for a in range(fn.vram, fn.vram+fn.size, 4))
+                or any(d.rom is not None and d.rom < fn.rom+fn.size and fn.rom < d.rom+d.size for d in data)
+                or sum(s.rom_start < fn.rom+fn.size and fn.rom < s.rom_end for s in segments) != 1
+                or sum(s.vram < fn.vram+fn.size and fn.vram < s.vram+s.rom_end-s.rom_start
+                       for s in segments) != 1
+                or image[fn.rom:fn.rom+fn.size] != b''.join(line.word.to_bytes(4, 'big') for line in fn.lines)):
+            continue
+        data.append(DataSymbol(f'D_{fn.vram:08X}', fn.vram, fn.rom, fn.size, 'data', boundary_proven=True))
+        removed.add(fn.rom)
+    return [fn for fn in functions if fn.rom not in removed], removed
+
+def _verified_sdk_prefix(fn, image, console, order):
+    """An exact linked SDK trampoline targets the next instruction in this mapping."""
+    if fn.size <= 16 or len(fn.lines) < 5 or fn.rom < 0 or fn.rom+fn.size > len(image):
+        return False
+    code = image[fn.rom:fn.rom+16]
+    if code != b''.join(line.word.to_bytes(4, order) for line in fn.lines[:4]):
+        return False
+    identity = console.sdk_assembly_identity(code, big_endian=console.big_endian)
+    if not identity or not identity.get('linked_exact') or not identity.get('separable_prefix'):
+        return False
+    high, low = fn.lines[0].word & 0xffff, fn.lines[1].word & 0xffff
+    target = ((high << 16) + (low - 0x10000 if low & 0x8000 else low)) & 0xffffffff
+    return target == fn.vram+16
+
 
 def repair(functions, data, image, console, segments, *, symbols=(), log=print, inline_data=()):
     """Keep all original instructions while joining/splitting strictly validated bodies."""
@@ -740,7 +1061,14 @@ def repair(functions, data, image, console, segments, *, symbols=(), log=print, 
         functions, data, image, console, segments, owner, explicit, pointers, references)
     functions, dead_invalid = _unentered_invalid_delay_fragments(
         functions, data, image, console, segments, owner, explicit, pointers, references, direct_calls)
-    if dead_prefixes or dead_thread_prefixes or dead_invalid:
+    functions, dead_loop_calls = _unentered_call_to_closed_loop(
+        functions, data, image, console, segments, owner, explicit, pointers, references, direct_calls)
+    functions, dead_frame_calls = _unentered_call_before_frame(
+        functions, data, image, console, segments, owner, explicit, pointers, references,
+        check=getattr(log, 'check_cancel', lambda: None))
+    functions, coprocessor_fragments = _coprocessor_overlay_fragments(
+        functions, data, image, console, segments, owner, explicit, pointers, references)
+    if dead_prefixes or dead_thread_prefixes or dead_invalid or dead_loop_calls or dead_frame_calls or coprocessor_fragments:
         starts = {fn.vram for fn in functions}
         names = {fn.name: fn.vram for fn in functions}
         for fn in functions:
@@ -753,6 +1081,12 @@ def repair(functions, data, image, console, segments, *, symbols=(), log=print, 
         log(f'Preserved {len(dead_prefixes)+3*len(dead_thread_prefixes)} unentered words before independently entered functions as data.')
         if dead_invalid:
             log(f'Preserved {len(dead_invalid)} unentered invalid-delay fragments as data.')
+        if dead_loop_calls:
+            log(f'Preserved {len(dead_loop_calls)} unentered calls and recovered their closed loops.')
+        if dead_frame_calls:
+            log(f'Preserved {len(dead_frame_calls)} unentered calls and recovered their closed frames.')
+        if coprocessor_fragments:
+            log(f'Preserved {len(coprocessor_fragments)} unentered coprocessor fragments as data.')
     named_or_pointed = explicit | pointers
     for dest,offset,segment in shared:
         references[dest].discard((offset,segment))
@@ -1121,6 +1455,25 @@ def repair(functions, data, image, console, segments, *, symbols=(), log=print, 
                                  and (is_frame(following.lines[0].word)
                                       or assembly_extent(image,following.rom,following.rom+following.size,
                                                          following.vram,console,order,allow_cache=True)==following.size))
+                if (following is not None and not next_is_entry and not following.vram % 8
+                        and (following.vram in direct_calls or following.vram in pointers
+                             or any(source in reference_bodies
+                                    and not following.rom <= source < following.rom+following.size
+                                    for source, _ in references.get(following.vram, ())))):
+                    from ..arch.mips_gaps import extent
+
+                    # A called leaf may contain code outside the assembly-only
+                    # recognizer. A pointer table or an address materialized by
+                    # other code can name an entry without a direct call. Require
+                    # the entire body to close before accepting its alignment.
+                    flow = extent(image, following.rom, following.rom+following.size, following.vram,
+                                  order, console.cpu_variant)
+                    next_is_entry = flow['direct_flow_closed'] and flow['extent_bytes'] == following.size
+                if (following is not None and not next_is_entry and not following.vram % 8
+                        and any(source in reference_bodies and not following.rom <= source < following.rom+following.size
+                                for source, _ in references.get(following.vram, ()))
+                        and _verified_sdk_prefix(following, image, console, order)):
+                    next_is_entry = True
                 if after-before > LONG_ALIGNMENT or not (next_is_data or next_is_entry):
                     return False
                 candidates = b'|'.join(re.escape(addr.to_bytes(4,order))
@@ -1437,6 +1790,41 @@ def repair(functions, data, image, console, segments, *, symbols=(), log=print, 
                     for fn in final if (fn.rom, fn.vram) in late_stale)
         final = [fn for fn in final if (fn.rom, fn.vram) not in late_stale]
         log(f'Left {len(late_stale)} additional proven stale code copies in the original image.')
+    # A verified SDK trampoline is a separate object entry even when splat
+    # attached the exception handler it jumps to. Preserve the complete delay
+    # slot and make the handler's existing address independently linkable.
+    split_entries = []
+    names = {fn.name for fn in final}
+    starts = {(fn.rom, fn.vram) for fn in final}
+    for fn in final:
+        entry = fn.vram+16
+        name = f'func_{entry:08X}'
+        external = any(source in reference_bodies and not fn.rom <= source < fn.rom+fn.size
+                       for source, _ in references.get(fn.vram, ()))
+        if (not external or name in names or (fn.rom+16, entry) in starts
+                or not _verified_sdk_prefix(fn, image, console, order)
+                or any(fn.vram < at < entry for at in explicit | pointers | set(references) | fn.labels | set(fn.entry_aliases))
+                or any(d.rom is not None and d.size and d.rom < fn.rom+16 and fn.rom < d.rom+d.size for d in data)):
+            split_entries.append(fn)
+            continue
+        if any(any(not match.start() % 4 for match in re.finditer(
+                b'(?=(' + re.escape(address.to_bytes(4, order)) + b'))', image))
+               for address in range(fn.vram+4, entry, 4)):
+            split_entries.append(fn)
+            continue
+        head = replace(fn, lines=fn.lines[:4], labels={a for a in fn.labels if a < entry},
+                       entry_aliases={a:n for a,n in fn.entry_aliases.items() if a < entry})
+        tail = replace(fn, name=name, rom=fn.rom+16, vram=entry, lines=fn.lines[4:],
+                       labels={a for a in fn.labels if a >= entry},
+                       entry_aliases={a:n for a,n in fn.entry_aliases.items() if a >= entry})
+        alias = f'D_{entry:08X}'
+        if not any(item.name == alias for item in data):
+            data.append(DataSymbol(alias, entry, fn.rom+16, 0, 'func'))
+        split_entries.extend((head, tail))
+        names.add(name)
+    if len(split_entries) != len(final):
+        log(f'Separated {len(split_entries)-len(final)} verified SDK entry preambles from their handlers.')
+    final = split_entries
     return _restore_original_delay_slots(final, original_entries, image, order)
 
 
