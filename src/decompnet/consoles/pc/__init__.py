@@ -75,8 +75,14 @@ class WindowsPC(Console):
                           "through wine on Linux and macOS, which you install)"),
              ("ghidra", "finds a PC game's functions, and drafts for platforms m2c can't read (540 MB, needs Java 21+)"))
     kits = ("visualcpp",)  # the user's own Visual C++ copies: games built with a build the packs don't have
-    guides = ("x86", "cpp")
+    guides = ("x86", "x64", "cpp")
     compiler_guide = "x86"
+
+    def up_front_guide(self, compiler: str) -> str:
+        """x64 projects need the 64-bit ABI guide, not the 32-bit one."""
+        if X64_SUFFIX in str(compiler or ""):
+            return "x64"
+        return self.compiler_guide
     ram = (0x00400000, 0x80000000)  # a 32-bit program's address space above its usual image base
     demo = "demo-pc"
     demo_tools = ("msvc", "objdiff-cli", "wibo", "ghidra", "java")  # Ghidra needs Java 21 or newer
