@@ -463,12 +463,23 @@ class WindowsPC(Console):
         return path.relative_to(fp.root).as_posix()
 
     def exact_drafts(self, fp, symbol: str, known: str = "") -> list[tuple[str, str]]:
-        """drafts.exact's shapes are 32-bit x86's: a 64-bit game gets none yet (ROADMAP.md, Newer Windows games), only
-        Ghidra's drafts made compilable."""
-        from . import drafts, scratch
+        """drafts.exact's shapes are 32-bit x86's; a Windows x64 program built by x64 MSVC gets drafts_x64's, and
+        anything else none (Ghidra's drafts made compilable still reach autopilot independently)."""
+        from . import drafts, drafts_x64, scratch
 
         if self.target(fp) == "x64":
-            return []
+            manifest = fp.manifest or {}
+            compiler = str(manifest.get("compiler") or "")
+            # x64's one calling convention is MSVC's; another compiler's x64 code needn't have these shapes
+            if manifest.get("platform", "pc") != "pc" or not compiler.startswith("MSVC/") or \
+                    not compiler.removeprefix("MSVC/").endswith(X64_SUFFIX):
+                return []
+            try:
+                entry = _entries(fp).get(symbol)
+                code = entry and scratch.data_bytes(fp.root, manifest, entry["addr"], entry["size"])
+                return drafts_x64.exact(code, entry["addr"], entry["relocs"], known) if code else []
+            except Exception:  # a broken entry or recognizer must not stop the compilable drafts
+                return []
         entry = _entries(fp).get(symbol)
         code = entry and scratch.data_bytes(fp.root, fp.manifest or {}, entry["addr"], entry["size"])
         return drafts.exact(code, entry["addr"], entry["relocs"], known) if code else []
