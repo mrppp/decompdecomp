@@ -70,13 +70,18 @@ button{font:inherit;padding:.35rem .7rem;border:1px solid #444;background:#181a1
 button.on{background:#2d5b9a;border-color:#4b87d6}.err{color:#ff9a8a}table{border-collapse:collapse;width:100%;margin-top:.75rem}
 th,td{border-bottom:1px solid #2a2d33;padding:.35rem .45rem;text-align:left;vertical-align:top}th{position:sticky;top:0;background:#14161a;z-index:1}
 .small{font-size:.85rem}.tag{padding:.1rem .35rem;border:1px solid #444;border-radius:4px;margin-right:.2rem}
+pre.diff{white-space:pre-wrap;word-break:break-word;background:#111318;padding:.6rem;border:1px solid #2a2d33;max-height:32rem;overflow:auto}
+tr.fn{cursor:pointer}tr.fn:hover{background:#151922}
 </style></head><body>
 <h1>MC1 triage &amp; near-match workbench</h1>
 <p class="muted small">Read-only. Classifications are evidence, not match status. Hand-written assembly never counts as genuine C.</p>
 <div class="row"><label>Project <input id="slug" size="18"></label><span id="summary" class="muted"></span></div>
 <div class="row" id="buckets"></div>
+<div class="row"><label class="check"><input type="checkbox" id="onlyEligible"> Hide parked (3+ non-improving attempts)</label>
+<label>Which diff <select id="diffWhich"><option value="latest">Latest</option><option value="best">Best</option><option value="matched">Matched</option></select></label></div>
 <p id="error" class="err"></p>
-<table id="rows"><thead><tr><th>Function</th><th>Triage</th><th>Confidence</th><th>Score</th><th>Insns</th><th>Attempts</th><th>Evidence</th><th>Flags</th><th>Source</th><th>Last attempt</th></tr></thead><tbody></tbody></table>
+<table id="rows"><thead><tr><th>Function</th><th>Triage</th><th>Confidence</th><th>Score</th><th>Insns</th><th>Attempts</th><th>Retry</th><th>Evidence</th><th>Flags</th><th>Source</th><th>Last attempt</th></tr></thead><tbody></tbody></table>
+<details id="diffPanel"><summary>Instruction diff</summary><p id="diffMeta" class="muted small"></p><pre id="diffRows" class="diff">Select a function row.</pre></details>
 <script>
 const BUCKETS = ['<=20','21-100','>100','unbucketed'];
 let bucket = '__BUCKET__';
@@ -86,18 +91,31 @@ function renderBuckets(){document.getElementById('buckets').innerHTML = BUCKETS.
 function renderSummary(d){const s=d.summary||{}, cats=s.categories||{}, bs=d.buckets||{};
   document.getElementById('summary').textContent = `${s.total||0} functions · open ${(s.statuses||{}).open||0} · asm ${(s.statuses||{}).asm||0} · `+
     Object.entries(cats).map(([k,v])=>`${k} ${v}`).join(', ')+` · buckets `+Object.entries(bs).map(([k,v])=>`${k} ${v}`).join(', ');}
-function renderRows(d){const body=document.querySelector('#rows tbody');body.innerHTML=(d.queue||[]).map(r=>{
-  const flags=Object.entries(r.meta_flags||{}).map(([k,v])=>v?`<span class="tag">${esc(k)}</span>`:'').join('');
-  const last=r.last_attempt?`#${esc(r.last_attempt.id)} score ${esc(r.last_attempt.score)} via ${esc(r.last_attempt.via||'')}`:'';
-  return `<tr><td class="mono">${esc(r.name)}</td><td>${esc(r.category)}</td><td>${esc(r.confidence)}</td><td>${esc(r.score)}</td>`+
-    `<td>${esc(r.n_insns)}</td><td>${esc(r.attempts)}</td><td class="small">${esc(r.evidence)}</td><td>${flags}</td>`+
-    `<td>${r.source_present?'yes':'no'}</td><td class="small">${last}</td></tr>`;}).join('')||'<tr><td colspan="10" class="muted">No functions in this bucket.</td></tr>';}
+function renderRows(d){const body=document.querySelector('#rows tbody');const only=document.getElementById('onlyEligible').checked;
+  const rows=(d.queue||[]).filter(r=>!only||r.retry_state!=='stop');
+  body.innerHTML=rows.map(r=>{
+    const flags=Object.entries(r.meta_flags||{}).map(([k,v])=>v?`<span class="tag">${esc(k)}</span>`:'').join('');
+    const last=r.last_attempt?`#${esc(r.last_attempt.id)} score ${esc(r.last_attempt.score)} via ${esc(r.last_attempt.via||'')}`:'';
+    const retry=r.retry_state==='stop'?`<span class="tag">parked ${esc(r.non_improving_streak)}</span>`:'eligible';
+    return `<tr class="fn" data-name="${esc(r.name)}"><td class="mono">${esc(r.name)}</td><td>${esc(r.category)}</td><td>${esc(r.confidence)}</td><td>${esc(r.score)}</td>`+
+      `<td>${esc(r.n_insns)}</td><td>${esc(r.attempts)}</td><td>${retry}</td><td class="small">${esc(r.evidence)}</td><td>${flags}</td>`+
+      `<td>${r.source_present?'yes':'no'}</td><td class="small">${last}</td></tr>`;}).join('')||'<tr><td colspan="11" class="muted">No functions in this bucket.</td></tr>';
+  body.querySelectorAll('tr.fn').forEach(tr=>tr.onclick=()=>showDiff(tr.dataset.name));}
+async function showDiff(name){const slug=document.getElementById('slug').value.trim();const which=document.getElementById('diffWhich').value;
+  document.getElementById('diffMeta').textContent=`${name} · ${which} · loading…`;document.getElementById('diffRows').textContent='';
+  try{const u=`/api/mc1-diff?slug=${encodeURIComponent(slug)}&name=${encodeURIComponent(name)}&which=${encodeURIComponent(which)}`;
+    const d=await (await fetch(u,{credentials:'same-origin'})).json();if(d.error)throw new Error(d.error);
+    document.getElementById('diffMeta').textContent=`${name} · ${which} · arch ${esc(d.arch||'?')} · ${d.detail?.kind||d.kind||''} · ${d.detail?.percent??''}%`;
+    if(!d.supported){document.getElementById('diffRows').textContent=d.message||'Instruction diff unavailable.';return;}
+    document.getElementById('diffRows').textContent=(d.rows||[]).map(r=>`${String(r[0]||' ')}  ${r[1]??''}   ${r[2]??''}`).join('\n')||'(no rows)';
+  }catch(e){document.getElementById('diffMeta').textContent=`${name} · error`;document.getElementById('diffRows').textContent=String(e.message||e);}}
 async function load(){document.getElementById('error').textContent='';const slug=document.getElementById('slug').value.trim();
   if(!slug){document.getElementById('error').textContent='Enter a project slug.';return;}
   try{const u=`/api/mc1-triage?slug=${encodeURIComponent(slug)}&bucket=${encodeURIComponent(bucket)}`;
     const d=await (await fetch(u,{credentials:'omit'})).json();if(d.error){throw new Error(d.error);}renderSummary(d);renderRows(d);}
   catch(e){document.getElementById('error').textContent=String(e.message||e);}}
 document.getElementById('slug').value='__SLUG__';
+document.getElementById('onlyEligible').onchange=()=>load();
 renderBuckets();load();
 </script></body></html>"""
         page = page.replace("__SLUG__", slug).replace("__BUCKET__", bucket)

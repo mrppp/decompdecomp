@@ -1580,6 +1580,28 @@ def register(app: App) -> None:
         return {'summary': summary(store), 'buckets': buckets(store),
                 'queue': queue(store, bucket), 'bucket': bucket}
 
+    def p_mc1_diff(slug, request, data):
+        """Read-only instruction diff for one workbench function.
+
+        Uses the app's existing diff path; no judging or saved source is changed.
+        Rows are rendered only where the app can actually produce them.
+        """
+        name = str(request.query_params.get('name') or '')
+        if not name:
+            raise ValueError("name is required")
+        which = str(request.query_params.get('which') or 'latest')
+        if which not in ('latest', 'best', 'matched'):
+            raise ValueError(f"unknown diff selection {which!r}")
+        proj = net.project_row(slug)
+        detail = net.function_diff(slug, name, which)
+        rows = detail.get('rows')
+        arch = str(proj['arch'] or '') if 'arch' in proj.keys() else ''
+        kind = str(json.loads(proj['config']).get('kind') or '') if 'config' in proj.keys() else ''
+        return {'name': name, 'which': which, 'arch': arch, 'kind': kind,
+                'supported': bool(rows), 'rows': rows,
+                'message': None if rows else 'Instruction diff is not available for this project/architecture.',
+                'detail': detail}
+
     def p_save(slug, request, data):
         """Save the project's work as plain files (app/saves.py): to its progress/ folder, or one the user picks."""
         return saves.save(net, slug, hostenv.local_path(data["folder"]) if data.get("folder") else None)
@@ -1648,6 +1670,7 @@ def register(app: App) -> None:
         "/api/function": (p_function, ["GET"]),
         "/api/function-notes": (p_function_notes, ["GET"]),
         "/api/mc1-triage": (p_mc1_triage, ["GET"]),
+        "/api/mc1-diff": (p_mc1_diff, ["GET"]),
         "/api/diff": (lambda s, r, d: net.function_diff(s, r.query_params.get("name", ""),
                                                         r.query_params.get("which", "latest")), ["GET"]),
         "/api/symbol-names": (p_symbol_names, ["POST"]),
