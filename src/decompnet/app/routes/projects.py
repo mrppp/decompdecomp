@@ -65,7 +65,7 @@ def register(app: App) -> None:
                         return fn(slug, request, data)  # Metadata is published by autosave, without another recheck here.
                     if request.method == "POST" and request.url.path in (
                         '/api/try', '/api/cross-game/run', '/api/reconcile-matches', '/api/reimport', '/api/code-audit', '/api/missed-functions',
-                        '/api/permuter/function', '/api/deep-permuter', '/api/play', '/api/play-export', '/api/port-export-options', '/api/recompile',
+                        '/api/permuter/function', '/api/deep-permuter', '/api/play', '/api/play-export', '/api/port-export-options', '/api/port-touch', '/api/recompile',
                     ):
                         return fn(slug, request, data)  # The worker synchronizes; return its job without waiting.
                     if request.method == "GET" or request.url.path == "/api/permuter/pass":
@@ -106,7 +106,7 @@ def register(app: App) -> None:
                         return response(perform, started, JSONResponse, request.url.path)
                     finally:current_project.reset(token)
                 execute=(reader or call) if request.method=="GET" else call
-                if request.url.path in ('/api/cross-game/run', '/api/port-export-options') or (
+                if request.url.path in ('/api/cross-game/run', '/api/port-export-options', '/api/port-touch') or (
                     request.url.path == '/api/recompile' and 'preview' not in request.query_params
                 ) or (request.url.path == '/api/play-export' and not data.get('show')):
                     execute=app.control
@@ -406,6 +406,16 @@ def register(app: App) -> None:
         row = store.one("SELECT value FROM settings WHERE key=?", key)
         return {"targets": json.loads(row["value"]) if row else [], "available": net.is_rom(project),
                 "mac": sys.platform == "darwin", "job": jobs.active(("play-export",), project=slug)}
+
+    def port_touch(slug, request, data):
+        """The touchscreen exports' on-screen touch controls (port/wasm/touch.py): read, saved, or back to default."""
+        from ...port.wasm import touch
+
+        if request.method == "POST":
+            if data.get("reset"):
+                return {"layout": touch.save(net, slug, touch.default_layout()), "buttons": touch.BUTTONS}
+            return {"layout": touch.save(net, slug, data.get("layout")), "buttons": touch.BUTTONS}
+        return {"layout": touch.read(net, slug), "buttons": touch.BUTTONS, "shapes": touch.SHAPES}
 
     def p_play_export(slug, request, data):
         """Build the selected targets in one cancellable job, or open an existing export's folder."""
@@ -1160,7 +1170,12 @@ def register(app: App) -> None:
     def p_deep_sweep(slug, request, data):
         sweeps = net.deep_sweeps
         if request.method == 'GET':
-            return sweeps.control(slug) if request.query_params.get('view') == 'control' else sweeps.status(slug, full=request.query_params.get('full') == '1')
+            view = request.query_params.get('view')
+            if view == 'control':
+                return sweeps.control(slug)
+            if view == 'done':
+                return sweeps.done_functions(slug)
+            return sweeps.status(slug, full=request.query_params.get('full') == '1')
         action = data.get('action', 'start')
         if action == 'export-metrics':
             from ..metrics_export import save
@@ -1177,7 +1192,8 @@ def register(app: App) -> None:
         return sweeps.start(slug, data.get('minutes', 5), data.get('max_variants', DEFAULT_VARIANTS), data.get('repeat', False),
                             data.get('threads', 0), data.get('compiler_profiles', 1), data.get('loop', True),
                             data.get('threads_per_function', 1), data.get('maximum_throughput', False), data.get('compile_slots', 0),
-                            data.get('rank_candidates', False), data.get('function_order', 'smart'))
+                            data.get('rank_candidates', False), data.get('function_order', 'smart'),
+                            all_repairs=data.get('all_repairs', False))
 
     def p_function_notes(slug, request, data):
         from ..function_history import notes_page
@@ -1342,6 +1358,10 @@ def register(app: App) -> None:
         check.ordered.set()
         check.donor_workers, check.donor_maximum, check.donor_compile_slots = maintenance_tasks.donor_options(
             data.get('workers', 0), data.get('maximum_throughput', False), data.get('compile_slots', 0))
+        donor_slug = str(data.get('donor_slug') or '').strip()
+        if donor_slug and donor_slug == slug:
+            raise ValueError('Choose another game to focus on.')
+        check.donor_slug = donor_slug
         paused = None
 
         def work(log):
@@ -1669,6 +1689,7 @@ def register(app: App) -> None:
         "/api/play": (p_play, ["POST"]),
         "/api/play-export": (p_play_export, ["POST"]),
         "/api/port-export-options": (port_export_options, ["GET", "POST"]),
+        "/api/port-touch": (port_touch, ["GET", "POST"]),
         "/api/rename-calls": (p_rename_calls, ["POST"]),
         "/api/fix-calls": (p_fix_calls, ["POST"]),
         "/api/port-identity": (p_port_identity, ["POST"]),

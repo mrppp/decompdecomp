@@ -7,7 +7,7 @@ from uuid import uuid4
 
 from ..network import NetworkError
 from ..rom.export_process import progress_step
-from . import repository_sync, saves
+from . import bytematch, repository_sync, saves
 
 MARKER = 'decompdecomp-repository.json'
 # A saved repository's own words at its root (a provenance notice, its agents' rules, a license) are public and stay
@@ -57,12 +57,13 @@ def public(name):
     path = Path(name)
     if path.is_absolute() or '..' in path.parts:return False
     if len(path.parts) == 1:return name in ROOT_FILES
+    if name == bytematch.WORKFLOW_PATH:return True
     if path.parts[0] == 'src':return path.suffix in ('.c', '.cpp', '.h')
     if path.parts[0] == 'include':return path.suffix in ('.h', '.inc')
     if path.parts[0] == 'progress':
         rest = path.relative_to('progress')
         # data.json and data/: the game's data in C (app/data_saves.py)
-        return (str(rest) in (*saves.TOP_FILES, 'README.md', 'decompdecomp-progress.svg', 'data.json') or
+        return (str(rest) in (*saves.TOP_FILES, 'README.md', 'decompdecomp-progress.svg', 'decompdecomp-function-map.svg', 'data.json') or
                 len(rest.parts) == 2 and rest.parts[0] in ('src', 'best', 'include', 'data')
                 and rest.suffix == ('.h' if rest.parts[0] == 'include' else '.c'))
     return False
@@ -72,10 +73,11 @@ def ignore():
     # An allowlist protects unrecognized ROM extensions and arbitrary extraction folders too.
     root = '\n'.join('!/'+name for name in sorted(ROOT_FILES) if name != '.gitignore')
     return ('# Full decompilation repository: game images and extracted data stay local.\n/*\n!/.gitignore\n'+root+
-            '\n!/src/\n/src/**\n!/src/**/\n!/src/**/*.c\n!/src/**/*.cpp\n!/src/**/*.h\n'
+            '\n!/.github/\n/.github/*\n!/.github/workflows/\n/.github/workflows/*\n!/.github/workflows/progress.yml\n'
+            '!/src/\n/src/**\n!/src/**/\n!/src/**/*.c\n!/src/**/*.cpp\n!/src/**/*.h\n'
             '!/include/\n/include/**\n!/include/**/\n!/include/**/*.h\n!/include/**/*.inc\n'
             '!/progress/\n/progress/*\n!/progress/decompdecomp.json\n!/progress/notes.json\n!/progress/verification.json\n!/progress/README.md\n'
-            '!/progress/decompdecomp-progress.svg\n!/progress/src/\n/progress/src/*\n!/progress/src/*.c\n'
+            '!/progress/decompdecomp-progress.svg\n!/progress/decompdecomp-function-map.svg\n!/progress/src/\n/progress/src/*\n!/progress/src/*.c\n'
             '!/progress/best/\n/progress/best/*\n!/progress/best/*.c\n!/progress/include/\n'
             '/progress/include/*\n!/progress/include/*.h\n!/progress/data.json\n!/progress/data/\n'
             '/progress/data/*\n!/progress/data/*.c\n')
@@ -138,8 +140,9 @@ def prepare(net, slug, path, root, log):
     if net.progress.errors.get(slug):raise NetworkError(net.progress.errors[slug])
     destination.parent.mkdir(parents=True, exist_ok=True)
     old = saves.split_files(saves._read_owned(destination)) if (destination/saves.MANIFEST).is_file() else {}
-    if old and (destination/'decompdecomp-progress.svg').is_file():
-        old['decompdecomp-progress.svg'] = (destination/'decompdecomp-progress.svg').read_text(encoding='utf-8')
+    for card in ('decompdecomp-progress.svg', 'decompdecomp-function-map.svg'):
+        if old and (destination/card).is_file():
+            old[card] = (destination/card).read_text(encoding='utf-8')
     baseline = {name: repository_sync.digest(repository_sync.inside(destination, name)) for name in old}
     with tempfile.TemporaryDirectory(prefix='.decomp-repository-', dir=destination.parent) as temporary:
         stage = Path(temporary)/'tree'
@@ -159,6 +162,8 @@ def prepare(net, slug, path, root, log):
             raise NetworkError('Progress changed while preparing its source repository. Retry.')
         managed = {str(p.relative_to(stage)): repository_sync.digest(p) for p in (stage/'src').rglob('*.c')}
         (stage/repository_sync.STATE).write_text(json.dumps({'format':1, 'owned':managed, 'accepted':[], 'verified_build':True}, indent=1)+'\n', encoding='utf-8')
+        manifest = json.loads((stage/'build.json').read_text(encoding='utf-8')) if (stage/'build.json').is_file() else None
+        bytematch.write_workflow(stage, manifest, slug)
         readme = stage/'README.md'
         readme.write_text(readme.read_text(encoding='utf-8')+'\n## Open in decompdecomp\n\nOpen this repository with **New project → Open a saved project** and supply your own game copy. '
                           'The `progress/` folder retains matches, drafts, names, notes, headers and compiler settings. '

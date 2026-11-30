@@ -1023,9 +1023,9 @@ async function stopGame() {
 }
 
 /* Export options belong to the project. The server owns the batch and continues it across navigation. */
-const EXPORT_CHOICES = ["App", "Window", "Web", "WebSimd", "Ios", "Miyoo", "SteamDeck"];
+const EXPORT_CHOICES = ["App", "Window", "Web", "WebSimd", "Ios", "Miyoo", "SteamDeck", "Retroid", "Android"];
 const EXPORT_LABELS = { app: "Standalone app (browser)", window: "Standalone app (Mac window via SDL3)",
-  web: "Website", ios: "iPhone / iPad", miyoo: "Miyoo Mini", steamdeck: "Steam Deck" };
+  web: "Website", ios: "iPhone / iPad", miyoo: "Miyoo Mini", steamdeck: "Steam Deck", retroid: "Retroid Pocket", android: "Android" };
 let exportState = null;
 
 function exportChoices() {
@@ -1075,6 +1075,7 @@ async function loadPortExportOptions(slug) {
     state.ready = true;
     state.mac = options.mac;
     panel.hidden = !options.available;
+    if (typeof loadTouchControls === "function") loadTouchControls(slug, options.available);  // touch.js
     renderExportControls(state);
     if (options.job && !state.job) exportGame(options.job);
   } catch (error) {

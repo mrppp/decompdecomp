@@ -211,9 +211,13 @@
   is stronger review evidence, but need not be the last edge taken. Full scans also review plausible instructions
   scheduled before a frame; only the address actually called can become a recovery. Neither a RAM copy nor sampled execution
   alone proves all game states were covered. **Add missed functions** can use an unreviewed or confirmed current audit's exact
-  execution capture and verified call target when the complete framed or leaf body also closes at that runtime mapping; it stages the
-  result and retains only scopes and functions whose split preserves the existing project. Initial imports have no saved
-  audit yet; collecting equivalent execution evidence during import remains planned. **Add missed functions** follows calls to a fixed point and can recover
+  execution capture and verified call target when the complete framed or leaf body also closes at that runtime mapping,
+  even if flow did not close under the candidate's earlier guessed address; it stages the
+  result and retains only scopes and functions whose split preserves the existing project. Initial imports and **Add
+  missed functions** also sample traceable indirect calls in the reference emulator, check the complete caller, target
+  body and captured bank against the original image, and retain only entries that pass the staged split. Observed bank
+  bytes are bound to their accepted function and image; conflicting contexts stay ambiguous. These finite runs do not
+  establish coverage of unvisited scenes. **Add missed functions** follows calls to a fixed point and can recover
   uniquely mapped scoped bodies after a temporary export split preserves existing project entries and each new body;
   their overlay scopes and existing symbols are retained. Conflicting groups are subdivided; a stopped search
   retains its verified groups and rechecks them on resume. The cartridge split is checked separately from appended
@@ -1625,6 +1629,23 @@ as a non-Steam game, SDL3 taken from the Steam client the Deck already has. A ra
 Mac. Left: the first run on a Deck (and on a Linux PC through the same pack), Steam artwork and a controller layout
 for the shortcut, the Deck's gyro and back buttons, and a pinned SDL3 in the pack for a Deck whose Steam has none.
 
+The Retroid Pocket is a fifth (Export… → For Retroid Pocket, `port/wasm/retroid.py`): the same host and SDL3 window
+compiled for 64-bit ARM Linux (baseline ARMv8-A, glibc 2.28) by the pinned Zig, full screen, packed as a ROCKNIX /
+PortMaster port (`ports/<Game>.sh` beside `ports/<Game>/`), SDL3 taken from the system. Left: the first run on a
+device, PortMaster's `control.txt` and gptokeyb hotkeys, artwork for the Ports menu, and stock Android (next).
+
+### The Retroid Pocket on Android
+
+Built (Export… → For Retroid Pocket / Android, `port/wasm/android.py`): an installable APK for 64-bit ARM Android
+8.0+, made from any computer with only the pinned Zig. The game is the native build compiled as a static musl program
+(`android/android.c` in place of `live.c`) packed as `lib/arm64-v8a/libgame.so`, started by a NativeActivity
+(`android/glue.c`, built freestanding against stub libraries) that shows its frames, plays its sound through AAudio and
+passes the gamepad on; the binary manifest and the v2 signature are written in Python, signed with one key per data
+folder so new exports install over old ones. Left: the first run on a device; immersive mode (the navigation bar
+hidden needs Java); an icon; touch controls (built for Android, iPhone / iPad and web: the Porting tab's editor,
+`port/wasm/touch.py`) still to try on real devices; a ROM chosen with Android's file picker so the APK could be shared without one; 32-bit
+ARM (older Android handhelds); a GPU renderer instead of the CPU's frames.
+
 ### A finished game runs as a WebAssembly build
 
 The Porting tab's **Play in browser** builds the game from its last save (only what changed) and opens it
@@ -1957,6 +1978,14 @@ No decoder scripts run. Object-build adapters and executing/reviewing proposed d
 planned; asset format descriptions are advisory text.
 
 ### ROM Explorer
+
+Runtime N64 scans recognize CI4 rows loaded as tiled bytes through physical or direct-mapped addresses, and preview
+the observed columns with their captured palette when the source pixels and TLUT uniquely match the cartridge.
+They also preview runtime-resident indexed float meshes when their descriptors, vertices and polygon records match
+one cartridge mapping; scene placement, materials and animation remain separate.
+
+Runtime-guided N64 scans can preview local non-flat triangle batches whose submitted vertex loads match indexed ring-LZ resources; scene transforms, materials and animation remain separate.
+Runtime-observed CI4 and CI8 loads can also identify ring-LZ texture records when the decoded pixels and captured palette match the cartridge. Palette mode remains an explicit preview choice when it was not observed.
 
 Indexed LZ banks expose named textures, including RDP textures drawn in separately paletted strips. Their object
 records expose local F3DEX2 meshes and levels of detail, and packed Standard MIDI banks offer stereo playback.

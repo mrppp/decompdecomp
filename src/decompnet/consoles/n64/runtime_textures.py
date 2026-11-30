@@ -10,7 +10,14 @@ VIS = (1200, 2400, 4000, 5000)
 
 def observe(image, rom, expected_sha1, *, log=lambda _: None, progress=lambda _: None, status=None, context=None):
     """Return assets backed by captured RAM and unique bytes in the analysis image."""
-    from decompassets.n64 import runtime_audio, runtime_packed_graphics, runtime_ptr_audio, runtime_textures
+    from decompassets.n64 import (
+        runtime_audio,
+        runtime_packed_graphics,
+        runtime_ptr_audio,
+        runtime_ring12_indexed,
+        runtime_ring12_local_models,
+        runtime_textures,
+    )
 
     from ...network import NetworkError
 
@@ -274,14 +281,14 @@ def observe(image, rom, expected_sha1, *, log=lambda _: None, progress=lambda _:
                             known.add(marker)
                     if 'texture_count' in merged[key]:
                         merged[key]['texture_count'] = len(previous)
-                elif key in merged and asset.get('layout') in ('runtime-zip-model', 'runtime-erz-model', 'runtime-edl-model', 'runtime-deflate-model', 'runtime-chunked-model', 'runtime-zlib-model', 'runtime-packed-model', 'runtime-variable-lz-model', 'runtime-generated-lz-model'):
+                elif key in merged and asset.get('layout') in ('runtime-zip-model', 'runtime-erz-model', 'runtime-edl-model', 'runtime-deflate-model', 'runtime-chunked-model', 'runtime-zlib-model', 'runtime-packed-model', 'runtime-variable-lz-model', 'runtime-generated-lz-model', 'runtime-rnc-chunk-model'):
                     previous = merged[key]['meshes']
                     def identity(item, layout=asset['layout']):
                         if layout in ('runtime-zip-model', 'runtime-erz-model'):
                             return item['vertex_offset'], item['commands']
                         if layout == 'runtime-edl-model':
                             return tuple(item['source']), tuple(tuple(face) for face in item['faces'])
-                        if layout == 'runtime-generated-lz-model':
+                        if layout in ('runtime-generated-lz-model', 'runtime-rnc-chunk-model'):
                             return item['data'], tuple(tuple(face) for face in item['faces'])
                         if layout == 'runtime-chunked-model':
                             return item['vertex'], item.get('captured', (item['command'], item.get('command_size'))) 
@@ -298,6 +305,8 @@ def observe(image, rom, expected_sha1, *, log=lambda _: None, progress=lambda _:
                     merged[key]['triangles'] = sum(item['triangles'] for item in previous)
                 else:
                     merged[key] = asset
+            direct += runtime_ring12_indexed.regions(image, snapshots, check=getattr(log, 'check_cancel', lambda: None))
+            direct += runtime_ring12_local_models.regions(image, snapshots, check=getattr(log, 'check_cancel', lambda: None))
             # The idle and scripted runs may see the same texture. Preserve
             # distinct captured palettes while avoiding duplicate map regions.
             unique = {}
@@ -305,7 +314,7 @@ def observe(image, rom, expected_sha1, *, log=lambda _: None, progress=lambda _:
                 key = (asset.get('offset'), asset.get('size'), asset.get('layout'),
                        asset.get('width'), asset.get('height'), asset.get('format'),
                        asset.get('palette_offset'), asset.get('palette_little_endian'), asset.get('palette'),
-                       asset.get('palette_format'), asset.get('odd_row_swap'))
+                       asset.get('palette_format'), asset.get('odd_row_swap'), asset.get('polygon_offset'))
                 unique[key] = asset
             # A bank may appear in several runs. Conflicting observed bases are
             # ambiguous and must not be promoted to playable samples.

@@ -40,6 +40,58 @@ def test_constructed_packed_texture_reaches_console_preview():
     assert (result['details']['width'], result['details']['height']) == (16, 15)
 
 
+def test_runtime_tiled_ci4_reaches_the_console_preview():
+    import struct
+
+    from decompassets.n64 import runtime_textures
+    from decompnet.consoles import get
+
+    pixels = bytes((i*37+i//11+17) % 256 for i in range(256))
+    palette = bytes((i*23+i//17+7) % 256 for i in range(512))
+    image = bytes(32)+palette+bytes(37)+pixels+bytes(32)
+    ram = bytearray(4096)
+    ram[0x200:0x300] = pixels
+    ram[0x600:0x800] = palette
+    for at, top, bottom in ((0x900, 0, 3), (0x980, 3, 7)):
+        source_end = (15*4+2) << 12 | bottom*4
+        render_end = (31*4) << 12 | bottom*4
+        commands = [(0xfd48001f,0x200), (0xf5480400,0x07000000), (0xe6000000,0),
+                    (0xf4000000 | top*4,0x07000000 | source_end), (0xe7000000,0),
+                    (0xf5400400,0), (0xf2000000 | top*4,render_end), (0xfd100000,0x600),
+                    (0xe8000000,0), (0xf5000100,0x07000000), (0xe6000000,0),
+                    (0xf0000000,0x073fc000), (0xe7000000,0)]
+        for index, pair in enumerate(commands):
+            struct.pack_into('>II',ram,at+index*8,*pair)
+    asset, = [row for row in runtime_textures.regions(image, [ram])
+              if row.get('layout') == 'runtime-tiled-physical-ci4']
+    result = get('n64').asset_preview(image, asset, {})
+    assert result['media'] == 'image'
+    assert (result['details']['width'], result['details']['height']) == (32, 8)
+
+
+def test_runtime_float_mesh_reaches_the_console_preview():
+    import struct
+
+    from decompassets.n64 import runtime_float_models
+    from decompnet.consoles import get
+
+    image = bytearray(0x1800)
+    for index, point in enumerate(((0.,0.,0.), (10.,0.,0.), (0.,10.,0.), (0.,0.,10.))):
+        struct.pack_into('>3f', image, 0x100+index*12, *point)
+    for index, vertices in enumerate(((0,3,6,9), (0,3,3,9), (3,6,9,0))):
+        struct.pack_into('>4I4H', image, 0x200+index*24, 0x100, 0x12345678+index,
+                         0x10203040, 0x11223344, *vertices)
+    struct.pack_into('>12I', image, 0x1100, 7, 0x80002180, 9, 0x800020c0, 4, 5,
+                     0x800020e0, 3, 0x80002000, 0, 2, 0x80002100)
+    ram = bytearray(0x4000)
+    ram[0x1f00:0x1f00+len(image)] = image
+    ram[0x2100] = 0x42  # The draw loop updates this sorting byte at runtime.
+    asset, = runtime_float_models.regions(bytes(image), [ram])
+    result = get('n64').asset_preview(bytes(image), asset, {'mesh': 0})
+    assert result['media'] == 'model'
+    assert (len(result['vertices']), result['triangles'], len(result['surfaces'])) == (4, 5, 5)
+
+
 def test_paired_legacy_mesh_reaches_console_preview():
     import struct
 
@@ -221,3 +273,25 @@ def test_ea_xa_sound_bank_reaches_console_preview():
     bank, = bnkb_audio.regions(image)
     result = get("n64").asset_preview(image, bank, {})
     assert result["media"] == "audio" and result["details"]["original_samples"] == 28
+
+
+def test_ring12_runtime_mesh_reaches_console_preview():
+    import hashlib
+    import struct
+
+    from decompnet.consoles import get
+
+    points = ((1, 2, 3), (20, 2, 3), (1, 30, 3), (1, 2, 40), (20, 30, 40))
+    data = bytes(0x40) + b''.join(struct.pack('>3hH2h4B', *p, 0, 0, 0, 255, 255, 255, 255) for p in points)
+    packed = bytearray()
+    for at in range(0, len(data), 8):
+        chunk = data[at:at+8]
+        packed.append((1 << len(chunk))-1)
+        packed.extend(chunk)
+    packed.extend(b'\0\0\0' if len(data) % 8 == 0 else b'\0\0')
+    commands = bytes.fromhex('0400144f80000040b100020400000608b100040600020806')
+    asset = dict(layout='runtime-ring12-model', offset=0, size=len(packed),
+                 digest=hashlib.sha256(packed).hexdigest(), label='Local mesh',
+                 meshes=[dict(commands=commands.hex())], preview_settings=dict(source='rom', offset=0))
+    result = get('n64').asset_preview(bytes(packed), asset, {})
+    assert result['media'] == 'model' and result['triangles'] == 4

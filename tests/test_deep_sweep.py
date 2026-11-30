@@ -842,6 +842,20 @@ def test_old_host_outage_errors_are_retryable_not_attention(sweep):
     assert row['state']=='pending' and row['error']==''
 
 
+def test_a_pass_that_lost_its_proposal_worker_is_asked_again(sweep):
+    """205 passes on one game ended 'Local proposal generator stopped (killed by signal 11)' before any repair ran. The
+    worker now skips the repair that crashes it, so these go back in the queue; other failures stay where they are."""
+    obj,net,*_=sweep
+    proj=net.project_row('game')
+    rows=net.store.all('SELECT * FROM functions WHERE project_id=? LIMIT 2',proj['id'])
+    obj.record(rows[0],'old-scope','error',1,10,error='Local proposal generator stopped (killed by signal 11; last output: x). Retry the repair.')
+    obj.record(rows[1],'old-scope','error',1,10,error='The saved C does not compile in the current context; fix its declarations before deep search.')
+    obj.recover_room_transport('game')
+    states={r['function_id']:(r['state'],r['error']) for r in net.store.all('SELECT function_id,state,error FROM deep_permutation_passes')}
+    assert states[rows[0]['id']]==('pending','')
+    assert states[rows[1]['id']][0]=='error'
+
+
 def test_room_status_is_read_only_even_with_old_transport_errors_and_a_writer(sweep,monkeypatch):
     import sqlite3
     obj,net,_,_=sweep
@@ -1363,6 +1377,50 @@ def test_cpu_ranking_reopens_completed_sweep_and_reaches_search(sweep, monkeypat
     assert obj.run('game', 1, 10, Log())['functions_tested'] == 0
     with pytest.raises(NetworkError, match='CPU constant ranking'):
         obj.start('game', rank_candidates='yes')
+
+
+def test_all_repairs_reopens_completed_sweep_and_reaches_search(sweep, monkeypatch):
+    obj, net, _, _ = sweep
+    assert obj.run('game', 1, 10, Log())['functions_tested'] == 2
+    obj.save('game', obj.config('game') | {'all_repairs': True})
+    assert obj.history('game', net._function('f0', 'game'))['stale']
+    assert obj.control('game')['all_repairs'] is True
+    calls = []
+
+    def search(net, slug, name, minutes, variants, log, *, all_repairs):
+        calls.append((name, all_repairs))
+        return {'tested': 1, 'matched': False}
+
+    monkeypatch.setattr(deep_permuter, 'run', search)
+    assert obj.run('game', 1, 10, Log())['functions_tested'] == 2
+    assert calls == [('f0', True), ('f1', True)]
+    with pytest.raises(NetworkError, match='every known repair'):
+        obj.start('game', all_repairs='yes')
+
+
+def test_done_functions_lists_permutations_score_improvement_and_stop_reason(sweep, monkeypatch):
+    obj, net, _, _ = sweep
+
+    def search(net, slug, name, minutes, variants, log):
+        if name == 'f0':
+            with net.store.tx() as db:
+                db.execute("UPDATE functions SET best_score=10 WHERE name='f0'")
+            return {'tested': 42, 'matched': False, 'starting_score': 40, 'best_score': 10,
+                    'reason': 'Time limit reached', 'elapsed': 60}
+        return {'tested': 18, 'matched': False, 'starting_score': 40, 'best_score': 40,
+                'reason': 'Every known repair tried', 'elapsed': 9}
+
+    monkeypatch.setattr(deep_permuter, 'run', search)
+    assert obj.run('game', 1, 10, Log())['functions_tested'] == 2
+    done = obj.done_functions('game')
+    assert done['total'] == 2
+    by_name = {item['function']: item for item in done['functions']}
+    assert by_name['f0']['tested'] == 42
+    assert by_name['f0']['starting_score'] == 40 and by_name['f0']['best_score'] == 10
+    assert by_name['f0']['score_gain'] == 30
+    assert by_name['f0']['reason'] == 'Time limit reached'
+    assert by_name['f1']['tested'] == 18 and by_name['f1']['score_gain'] == 0
+    assert by_name['f1']['reason'] == 'Every known repair tried'
 
 
 def rows_and_details():
