@@ -1570,6 +1570,16 @@ def register(app: App) -> None:
         function = str(request.query_params.get('function') or '')
         return {**listing(net, slug, function), 'name_hints': name_hints(net, slug, function)}
 
+    def p_mc1_triage(slug, request, data):
+        """Read-only MC1 triage summary and near-match queue. Never changes project state."""
+        from ..mc1_triage import BUCKETS, buckets, queue, summary
+        store = net.project_store(slug)
+        bucket = str(request.query_params.get('bucket') or '<=20')
+        if bucket not in BUCKETS:
+            raise ValueError(f"unknown MC1 bucket {bucket!r}")
+        return {'summary': summary(store), 'buckets': buckets(store),
+                'queue': queue(store, bucket), 'bucket': bucket}
+
     def p_save(slug, request, data):
         """Save the project's work as plain files (app/saves.py): to its progress/ folder, or one the user picks."""
         return saves.save(net, slug, hostenv.local_path(data["folder"]) if data.get("folder") else None)
@@ -1637,6 +1647,7 @@ def register(app: App) -> None:
         "/api/transcript": (p_transcript, ["GET", "POST"]),
         "/api/function": (p_function, ["GET"]),
         "/api/function-notes": (p_function_notes, ["GET"]),
+        "/api/mc1-triage": (p_mc1_triage, ["GET"]),
         "/api/diff": (lambda s, r, d: net.function_diff(s, r.query_params.get("name", ""),
                                                         r.query_params.get("which", "latest")), ["GET"]),
         "/api/symbol-names": (p_symbol_names, ["POST"]),
