@@ -3634,6 +3634,7 @@ def test_the_features_agents_use_work_on_a_64_bit_game(tmp_path):
     assert net.forks.read_data(agent, slug, "g_settings", 24).startswith(f"g_settings = {settings} (")
     names = net.forks.read_data(agent, slug, f"D_{_map(X64_BUILD / 'symbols.map')['g_level_names']:08X}", 32)
     assert "pointers in it: +0x0 -> 0x1400020" in names and "+0x8 -> 0x1400020" in names  # (8-byte pointers)
+    assert net.rename_symbol(agent, slug, clamp, "clamp_s32").startswith("✅")
     polished = sub(csource.get(source, "clamp_s32")).strip() + "\n"
     assert "readable now" in net.readability.submit(agent, slug, clamp, "// Keeps v within lo and hi.\n" + polished)
     assert "// Keeps v within lo and hi." in "".join(p.read_text() for p in (root / "src").rglob("*.cpp"))
