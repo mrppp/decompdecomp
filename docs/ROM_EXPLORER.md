@@ -223,10 +223,24 @@ mapping remains planned before these tools can reach project-mode consoles.
 N64 scene scans can identify local mesh parts in supported ring-LZ records when a
 captured descriptor links vertex and polygon tables and both complete tables match
 unique cartridge records. The model browser exposes connected, nonplanar parts;
-joint placement, materials and animation are not reconstructed. Ambiguous records
-are left out. A later scene can be captured with the controller-guided scan.
+joint placement, materials and animation are not reconstructed. When compressed polygon records share geometry, captured table IDs can identify
+the matching record. Records that remain ambiguous are left out. A later scene can be captured with the controller-guided scan.
+
+Scene scans can also preview nonplanar local mesh batches when the captured vertex
+bytes occur at several identical cartridge offsets. The preview reports their count;
+the loaded copy, scene placement, materials and animation remain unidentified.
+
+For supported packed-vertex resources, scene scans can also match the positions
+and texture coordinates of a captured local mesh batch to one recognized decoded
+resource. Triangle commands and vertex colors come from the capture; scene
+placement, materials and animation are not reconstructed.
 
 ### Automatic native textures
+
+N64 scene scans can trace segmented F3DEX2 tasks and find CI4 textures in
+supported flagged back-reference resources. Each complete decoded bitmap is
+checked against the captured load; the preview uses the palette captured in
+RAM, whose cartridge source may be unknown.
 
 N64 scans recognize source-assisted indexed texture banks, including RNC methods 1 and 2.
 Recognition checks the nested offset tables, format, dimensions, every bitmap and palette
