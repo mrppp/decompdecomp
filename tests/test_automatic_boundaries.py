@@ -1332,7 +1332,9 @@ def test_verified_sdk_trampoline_splits_from_handler_and_preserves_alignment(cas
         caller.lines[1] = replace(caller.lines[1], operands=f'$a1, $a1, %lo(func_{entry:08X})')
     expected = b''.join(w.to_bytes(4, 'big') for w in preamble)
     console = consoles.get('n64')
-    monkeypatch.setattr(console, 'sdk_assembly_identity', lambda code, **_: (
+    # setitem, not setattr: undoing setattr on this shared console leaves the method on the instance, which then
+    # hides later tests' class-level patches.
+    monkeypatch.setitem(console.__dict__, 'sdk_assembly_identity', lambda code, **_: (
         {'linked_exact': True, 'separable_prefix': True} if code == expected and case != 'unverified' else None))
     symbols = [f'interior = 0x{entry+4:08X};'] if case == 'interior_entry' else []
     data = []
@@ -1811,8 +1813,8 @@ def test_cache_fallthrough_does_not_absorb_identified_sdk_tail(monkeypatch, kind
              0xbcad0000, 0xbcad0010, 0x24840004, 0x03e00008, 0]
     image, functions, segments = fixture(words, cuts=(0, 20, 40))
     console = consoles.get('n64')
-    monkeypatch.setattr(console, f'sdk_{kind}_identity', lambda *args, **kwargs: {'name': 'sdk'})
-    monkeypatch.setattr(console, f'sdk_{kind}_sizes', (0, 100) if kind == 'shape' else (20,))
+    monkeypatch.setitem(console.__dict__, f'sdk_{kind}_identity', lambda *args, **kwargs: {'name': 'sdk'})
+    monkeypatch.setitem(console.__dict__, f'sdk_{kind}_sizes', (0, 100) if kind == 'shape' else (20,))
     assert not cache_fallthrough(*functions, image, console, 'big', segments, set(), [])
 
 

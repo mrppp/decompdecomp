@@ -466,8 +466,9 @@ def expand_basic_image(data: bytes, xex: dict, fmt: dict) -> bytes:
 
     With no compression the bytes at ``payload_offset`` already are the image. With basic compression each block
     contributes ``data_size`` bytes read from a cursor starting at ``payload_offset``, then ``zero_size`` zero
-    bytes; the concatenation must be exactly ``image_size`` bytes long. Encrypted bodies and the normal/delta
-    compression modes are refused: decompdecomp does not decrypt game data.
+    bytes. The concatenation may stop short of ``image_size`` (the console fills the rest with zeros), but never run
+    past it. Encrypted bodies and the normal/delta compression modes are refused: decompdecomp does not decrypt
+    game data.
     """
     payload, size = xex.get("payload_offset"), xex.get("image_size")
     if payload is None or size is None or size <= 0:
@@ -482,9 +483,12 @@ def expand_basic_image(data: bytes, xex: dict, fmt: dict) -> bytes:
                             f"found {len(image)}")
         return image
 
+    blocks = fmt.get("blocks", [])
+    if not blocks:
+        raise ForkError("this XEX2 basic-compression block table has no blocks: cannot expand its image")
     cursor = payload
     out = bytearray()
-    for data_size, zero_size in fmt.get("blocks", []):
+    for data_size, zero_size in blocks:
         if data_size + zero_size > size - len(out):
             raise ForkError(f"this XEX2 basic-compression block table expands past the declared image size "
                             f"of {size} bytes")
@@ -495,10 +499,7 @@ def expand_basic_image(data: bytes, xex: dict, fmt: dict) -> bytes:
         out += chunk
         out += bytes(zero_size)
         cursor += data_size
-    if len(out) != size:
-        raise ForkError(f"this XEX2 basic-compression block table expands to {len(out)} bytes, but the image "
-                        f"header says {size}")
-    return bytes(out)
+    return bytes(out) + bytes(size - len(out))
 
 
 def ghidra_image(game: Path, xex: dict, tmp: Path) -> Path:

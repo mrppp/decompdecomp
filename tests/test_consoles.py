@@ -199,7 +199,9 @@ def _function(net, slug: str, symbols: dict, name: str) -> tuple[str, str]:
 
     from decompnet.forks import csource
 
-    exact = next(a for s, a in symbols.items() if re.sub(r"^[_@]|@\d+$", "", s) == name)
+    exact = next((a for s, a in symbols.items() if re.sub(r"^[_@]|@\d+$", "", s) == name), None)
+    if exact is None:  # a scaffold demo (Xbox 360's) with functions of its own, not Demo Quest's
+        pytest.skip(f"this console's demo isn't built from Demo Quest: it has no {name}")
     pid = net.project_row(slug)["id"]
     rows = net.store.all("SELECT name, meta, vram FROM functions WHERE project_id=?", pid)
     # the symbol's own address, then without its low bit (a Thumb function's): an x86 function may start on any byte
@@ -326,8 +328,14 @@ def test_rom_explorer_reads_the_imported_image_without_changing_targets(demo):
 
     console,net,slug,game,_=demo
     if console.mode!=consoles.ROM:
-        with net.progress.view(), pytest.raises(NetworkError,match='original-image mapping'):
-            rom_explorer.listing(net,slug)
+        # A project-mode import that has the game's own image (GameCube, DOS, Xbox 360) can be read; nothing is
+        # scanned yet. Without an image, ROM Explorer says what it needs.
+        with net.progress.view():
+            if rom_explorer._source(net,net.project_row(slug)) is None:
+                with pytest.raises(NetworkError,match='ROM Explorer'):
+                    rom_explorer.listing(net,slug)
+            else:
+                assert rom_explorer.listing(net,slug)==dict(available=False,regions=[])
         return
     class ScanLog:
         def __call__(self,line):pass
