@@ -294,6 +294,23 @@ partial packs, odd-width packed CI4 rows, ZIP64, split/encrypted archives and ot
 methods remain unclassified. Other archived asset formats need separate format adapters.
 The updated scan revision refreshes existing maps on tab entry, retaining local notes.
 
+### Textures in indexed model archives
+
+Some indexed compressed archive members contain closed display lists that load CI4 or CI8
+textures and palettes from the same member. ROM Explorer exposes the bounded textures as
+an image view alongside the member's local model view. The display list proves the format,
+dimensions and palette; runtime use, model material bindings and scene placement remain
+unverified. The member is checked again before previewing.
+
+### Sprites with a group-correlated palette
+
+Some compressed sprite banks record an identifier for each group member. When at
+least two distinct sprites in one group uniquely match captured pixels and the same captured
+palette, other bounded sprites with that group and identifier can be previewed using that
+palette. These additional previews are marked **inferred**: neither their runtime use nor
+their palette is claimed as a direct capture. Conflicting or ambiguous captures disable
+the inference. A later scan retains stronger captured evidence for an identical asset.
+
 ### Texture browser and playback
 
 Open the sibling **Texture browser** card for detected banks and structurally recognized

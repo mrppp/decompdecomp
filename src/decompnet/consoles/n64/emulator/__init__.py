@@ -25,6 +25,7 @@ import os
 import platform
 import queue
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -44,6 +45,10 @@ SO = "dylib" if sys.platform == "darwin" else "so"  # (not on Windows: the front
 
 class EmulatorError(RuntimeError):
     pass
+
+
+class EmulatorCrashError(EmulatorError):
+    """The emulator process terminated from a signal before completing its report."""
 
 
 class EmulatorStuckError(EmulatorError):
@@ -173,6 +178,7 @@ class Run:
     timed_out: bool = False  # stopped by the timeout before its last VI (a game that never starts its video counts none)
     recorded: list[Path] = field(default_factory=list)  # EMU_RECORD: each call's <path>.state and <path>.rdram
     frame_dumps: dict[int, Path] = field(default_factory=dict)  # EMU_FRAME_DUMP: {frame: file}
+    vi_frame_dumps: dict[int, Path] = field(default_factory=dict)  # first task at or after each requested VI
 
 
 def parse(log: str) -> Run:
@@ -190,6 +196,8 @@ def parse(log: str) -> Run:
             out.dumps[int(parts[1])] = Path(line.split(None, 2)[2])
         elif parts[0] == "framedump" and len(parts) >= 3:
             out.frame_dumps[int(parts[1])] = Path(line.split(None, 2)[2])
+        elif parts[0] == "viframedump" and len(parts) >= 3:
+            out.vi_frame_dumps[int(parts[1])] = Path(line.split(None, 2)[2])
         elif parts[0] == "recorded" and len(parts) >= 4:
             out.recorded.append(Path(line.split(None, 3)[3]))
         elif parts[0] == "stopped" and len(parts) == 2:
@@ -349,10 +357,10 @@ def run(rom: Path, vis: int, *, inputs: str = "", dumps: dict[int, Path] | None 
         watches: list[tuple[int, int]] | tuple = (), breaks: list[int] | tuple = (), report_from: int = 0,
         max_hits: int = 200, expansion_pak: bool = False, controller_pak: bool = False, timeout: float = 1800,
         record: tuple[Path, int] | None = None, stop=lambda: False, on_record=None, pending: int = 0, on_call=None, on_call_progress=None,
-        frame_dumps: dict[int, Path] | None = None, input_clock: str = "vi", extra_env: dict[str, str] | None = None, saves: Path | None = None) -> Run:
+        frame_dumps: dict[int, Path] | None = None, vi_frame_dumps: dict[int, Path] | None = None, input_clock: str = "vi", extra_env: dict[str, str] | None = None, saves: Path | None = None) -> Run:
     """Run the user's ROM in the reversing emulator for `vis` vertical interrupts. `inputs`: the input script
     (input.c), timed in retraces or, with `input_clock` "frames", in the game's frames (its graphics tasks); `dumps`:
-    {vi: file}; `frame_dumps`: {frame: file}, RDRAM as the game hands over that graphics task; `watches`: (physical address, length) write breakpoints; `breaks`: virtual
+    {vi: file}; `frame_dumps`: {frame: file}; `vi_frame_dumps`: {vi: file}, the first task at or after the VI. Both task dumps capture RDRAM when the game submits it; `watches`: (physical address, length) write breakpoints; `breaks`: virtual
     addresses to stop at (breakpoints need the slower pure interpreter). `saves`: a folder the game's saves are read
     from and written to; without one the run has an empty folder of its own, removed after it."""
     folder = installed()
@@ -360,13 +368,15 @@ def run(rom: Path, vis: int, *, inputs: str = "", dumps: dict[int, Path] | None 
         raise EmulatorError("The reversing emulator isn't installed: install mupenRE under Compilers & tools → Tools (it builds from its source).")
     env = {**os.environ, "EMU_VIS": str(vis), "EMU_MAX": str(max_hits), "EMU_FROM": str(report_from)}
     for key in ("EMU_INPUT", "EMU_DUMP", "EMU_WATCH", "EMU_BREAK", "EMU_8MB", "EMU_FRAME_DUMP", "EMU_INPUT_CLOCK",
-                "EMU_CALL_SOCKET", "EMU_RECORD", "EMU_RECORD_PENDING", "EMU_MEMPAK"):
+                "EMU_VI_FRAME_DUMP", "EMU_CALL_SOCKET", "EMU_RECORD", "EMU_RECORD_PENDING", "EMU_MEMPAK"):
         env.pop(key, None)
     if input_clock == "frames":
         env["EMU_INPUT_CLOCK"] = "frames"
     env.update(extra_env or {})  # (settings of the video plugin's own: EMU_TASK_LOG, EMU_VI_LOG; a job's thread sets none of os.environ)
     if frame_dumps:
         env["EMU_FRAME_DUMP"] = ",".join(f"{n}:{Path(p).resolve()}" for n, p in sorted(frame_dumps.items()))
+    if vi_frame_dumps:
+        env["EMU_VI_FRAME_DUMP"] = ",".join(f"{n}:{Path(p).resolve()}" for n, p in sorted(vi_frame_dumps.items()))
     if inputs:
         env["EMU_INPUT"] = inputs
     if dumps:
@@ -492,14 +502,41 @@ def run(rom: Path, vis: int, *, inputs: str = "", dumps: dict[int, Path] | None 
             raise EmulatorError("Stopped.")
         return result
     if proc.returncode and not result.vis:
+        if proc.returncode < 0:
+            number = -proc.returncode
+            crashes = {getattr(signal, name) for name in ('SIGABRT', 'SIGBUS', 'SIGFPE', 'SIGILL', 'SIGSEGV')
+                       if hasattr(signal, name)}
+            error = EmulatorCrashError if number in crashes else EmulatorError
+            raise error(f'The emulator stopped with signal {number}.')
         raise EmulatorError("The emulator stopped: " + ("; ".join(result.errors) or text[-400:]))
     return result
+
+
+def run_observation(rom: Path, vis: int, *, log=print, stop=lambda: False, **kwargs) -> Run:
+    """Retry a crashed passive capture with the core's pure interpreter."""
+    try:
+        return run(rom, vis, stop=stop, **kwargs)
+    except EmulatorCrashError:
+        if (stop() or any(kwargs.get(key) for key in ('breaks', 'watches', 'saves', 'record', 'on_record',
+                                                       'on_call', 'on_call_progress'))):
+            raise
+        # A MIPS PC is four-byte aligned, so this sentinel cannot be reached.
+        # Breakpoint mode selects the core's pure interpreter without changing
+        # the user's saved emulator settings or retrying stateful recordings.
+        for key in ('dumps', 'frame_dumps', 'vi_frame_dumps'):
+            for path in (kwargs.get(key) or {}).values():
+                Path(path).unlink(missing_ok=True)
+                if key != 'dumps':
+                    Path(str(path) + '.task').unlink(missing_ok=True)
+        log('The cached interpreter crashed; retrying this observation with the pure interpreter.')
+        retry = dict(kwargs, breaks=(0xffffffff,))
+        return run(rom, vis, stop=stop, **retry)
 
 
 def run_for_observation(rom: Path, vis: int, *, log=print, stop=lambda: False, **kwargs) -> tuple[Run, bool]:
     """Retry a boot that never reaches video once with the Expansion Pak, for passive observation."""
     try:
-        result = run(rom, vis, stop=stop, **kwargs)
+        result = run_observation(rom, vis, log=log, stop=stop, **kwargs)
         retry = result.timed_out and not result.vis and not result.dumps
     except EmulatorStuckError as error:
         if error.frame or stop():
@@ -514,7 +551,7 @@ def run_for_observation(rom: Path, vis: int, *, log=print, stop=lambda: False, *
     log('The game did not reach video with 4 MiB; retrying observation with the Expansion Pak.')
     for path in (kwargs.get('dumps') or {}).values():
         Path(path).unlink(missing_ok=True)
-    return run(rom, vis, stop=stop, expansion_pak=True, **kwargs), True
+    return run_observation(rom, vis, log=log, stop=stop, expansion_pak=True, **kwargs), True
 
 
 def word(dump: bytes, address: int) -> int:

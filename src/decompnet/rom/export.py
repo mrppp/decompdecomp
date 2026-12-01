@@ -27,6 +27,7 @@ from ..hostenv import console_python
 from ..project import compiler_for
 from ..readme_links import DECOMPDECOMP, START_YOUR_OWN
 from . import export_workers, split
+from .generated_cleanup import clear_generated as _clear_generated
 from .symbols import AUTO_NAME
 
 _ADDR_COMMENT = re.compile(r"/\*\s*([0-9A-F]+)\s+([0-9A-F]{8})\b")
@@ -558,6 +559,12 @@ def _data_in_c(net, proj, out: Path, layout: list, objects: list, image: bytes, 
     return placed
 
 
+def _export_headers(net, project_id, units):
+    """An interrupted import can leave a unit without a saved header."""
+    return {unit: context['header'] if context is not None else ''
+            for unit, context in net._contexts(project_id, {*units, ''}).items()}
+
+
 def export_rom(net, slug: str, out: Path, console, log=print, *, sources=None) -> dict:
     """Write the rebuildable tree to `out`, build it once and report: {"path", "identical", "matched", ...}.
     `console` (consoles/) says its processor's assembler flags, the image's extension, its assembly's preamble."""
@@ -623,7 +630,7 @@ def export_rom(net, slug: str, out: Path, console, log=print, *, sources=None) -
         (out/'splat.yaml').write_text(yaml.safe_dump(exported_config, sort_keys=False), encoding='utf-8')
         for folder in (out/'asm', out/'src'):
             if folder.is_dir():
-                shutil.rmtree(folder)
+                _clear_generated(folder, log)
     remove_foreign_bank_labels(out, population, _segments(exported_config))
     for generated in (out / "src").glob("*.c"):
         generated.unlink()  # splat's INCLUDE_ASM files: this tree builds one object per function instead
@@ -637,7 +644,7 @@ def export_rom(net, slug: str, out: Path, console, log=print, *, sources=None) -
     rows = {address: dict(row) | ({"matched_source": sources[row['id']]['source'], "status": "matched"}
                                 if row['id'] in sources else {}) for address, row in rows.items()}
     units = net._unit_contexts(proj["id"])
-    headers = {unit: context["header"] for unit, context in net._contexts(proj["id"], {*units, ""}).items()}
+    headers = _export_headers(net, proj["id"], units)
     header = headers[""]
     (out / "include").mkdir(exist_ok=True)
     (out / "include" / "common.h").write_text(header, encoding="utf-8")
@@ -902,7 +909,7 @@ def export_rom(net, slug: str, out: Path, console, log=print, *, sources=None) -
     original_name = cfg["rom"].get("program")
     if console.id == "n64" and original_name and original_name != image_name:
         from ..consoles.n64 import boot_gzip
-        from ..consoles.n64.code import unpack_code
+        from ..consoles.n64.code import needs_verified_cartridge, unpack_code
 
         original = (work / original_name).read_bytes()
         from ..consoles.n64 import runtime_zlib
@@ -914,7 +921,17 @@ def export_rom(net, slug: str, out: Path, console, log=print, *, sources=None) -
         runtime_verified = runtime_zlib.verify_analysis(original, image, runtime_programs)
         blocks, cursor = [], len(original)
         compressed = unpack_code(original)
-        verified_blocks = any(original[offset:offset + 4] != b"RNC\x01" for offset, _ in compressed)
+        from ..consoles.n64 import paged_rnc_code
+
+        paged = paged_rnc_code.verified_pages(original, image, compressed)
+        if paged is None:
+            raise ExportError('Paged compressed analysis differs from its original cartridge; reimport before exporting.')
+        try:
+            paged_rnc_code.require_manifest(work, image_name, original, paged)
+        except ValueError as error:
+            raise ExportError(str(error)) from error
+        compressed += paged
+        verified_blocks = needs_verified_cartridge(original, compressed)
         for offset, payload in compressed:
             cursor += -cursor % 0x10 + 0x2000
             if image[cursor:cursor + len(payload)] != payload:
@@ -964,7 +981,9 @@ def export_rom(net, slug: str, out: Path, console, log=print, *, sources=None) -
             build["cartridge"]["byte_cipher_ranges"] = byte_cipher_ranges
         if runtime_verified or runtime_programs and not blocks:
             build["cartridge"]["runtime_zlib"] = runtime_programs
+    build["tools"] = standalone_tools(build)
     (out / "build.json").write_text(json.dumps(build, indent=1), encoding="utf-8")
+    (out / "requirements.txt").write_text(standalone_requirements(), encoding="utf-8")
     shutil.copyfile(Path(__file__).with_name("export_build.py"), out / "build.py")
     shutil.copyfile(Path(__file__).with_name("export_entry.py"), out / "export_entry.py")
     units_json = []
@@ -1020,6 +1039,56 @@ def export_rom(net, slug: str, out: Path, console, log=print, *, sources=None) -
             "fallback": as_fallback, "log": (proc.stdout + proc.stderr)[-3000:]}
 
 
+_PART_FIELDS = ("url", "sha256", "file", "subdir", "platforms", "build", "rosetta")
+
+
+def standalone_tools(build: dict) -> dict:
+    """The pinned tools build.py fetches on a machine without decompdecomp: the binutils and every GCC-style compiler
+    the export names, with their upstream archives and SHA-256 from toolchains.toml. A compiler this can't describe
+    (a full command, a driver, required runtimes) is left out: build.py then asks for decompdecomp."""
+    names = {build["compiler"].get("toolchain")}
+    names |= {r.get("toolchain") for r in build.get("compiler_ranges") or ()}
+    names |= {p.get("toolchain") for p in (build.get("function_compilers") or {}).values()}
+    names |= {o.get("compiler", {}).get("toolchain") for o in build.get("overlay_functions") or ()}
+    tools = {}
+    for tid in sorted(n for n in names if n) + ["binutils-mips"]:
+        try:
+            tc = toolchains.get(tid)
+        except toolchains.ToolchainError:
+            continue
+        if tid != "binutils-mips" and (not tc.cc or tc.cmd or tc.driver or tc.requires or tc.prelude or tc.cplusplus):
+            continue
+        tools[tid] = {"name": tc.name, "cc": list(tc.cc), "flags": list(tc.flags),
+                      "parts": [{k: part[k] for k in _PART_FIELDS if k in part} for part in tc.parts]}
+    return tools
+
+
+def standalone_requirements() -> str:
+    """What build.py imports on a machine without decompdecomp. splat is pinned to the version this export was
+    checked with (its output is what the build assembles); build.py reads ELF objects only through pyelftools' stable
+    API, and its newest releases need Python 3.10 where macOS's own python3 is 3.9."""
+    from importlib.metadata import PackageNotFoundError, version
+
+    try:
+        splat = f"splat64[mips]=={version('splat64')}"
+    except PackageNotFoundError:
+        splat = "splat64[mips]"
+    lines = ["pyelftools>=0.29", splat]
+    return "# python3 -m pip install -r requirements.txt (only needed without decompdecomp)\n" + "\n".join(lines) + "\n"
+
+
+# The README's build steps; OLD_BUILD_STEP is what exports said before build.py was standalone.
+BUILD_STEPS = """2. `python3 -m pip install -r requirements.txt` (Python 3.9 or later), unless decompdecomp is installed.
+3. `python3 build.py`. With decompdecomp installed it uses decompdecomp's period compiler and assembler; without it,
+   the first build downloads the same pinned compiler and binutils (checked against their SHA-256) into
+   `~/.cache/decompdecomp-build` (`DECOMP_TOOLS` picks another folder). On macOS the MIPS binutils are built from
+   their pinned source, which needs Xcode's command line tools; on Apple Silicon the Intel compiler runs under Rosetta.
+   A compiler that can't be downloaded (the build names it) still needs decompdecomp, and so does
+   `python3 build.py check NAME`, which uses its matcher."""
+OLD_BUILD_STEP = ("2. `python3 build.py` (it uses decompdecomp's period compiler and assembler, "
+                  "so decompdecomp must be installed).")
+
+
 def _write_docs(out: Path, title: str, console_name: str, base: str, matched: int, total: int, fallback) -> None:
     notes = "".join(f"\n- `{n}`: kept as assembly, {why}" for n, why in fallback)
     (out / "README.md").write_text(f"""# {title} (decompilation)
@@ -1033,7 +1102,7 @@ A matching decompilation of {title} for the {console_name}, started with {DECOMP
 ## Build
 
 1. Put your own copy of the game here as `{base}` (it is in `.gitignore`; never commit it).
-2. `python3 build.py` (it uses decompdecomp's period compiler and assembler, so decompdecomp must be installed).
+{BUILD_STEPS}
 
 ## Layout
 

@@ -517,13 +517,31 @@ def verify_unpacked_analysis(original: bytes, analysis: bytes) -> bool:
     padding before the original bytes are copied to the output.
     """
     blocks = unpack_code(original)
-    if not blocks:
-        return False
     expected = bytearray(original)
     for _, payload in blocks:
         expected.extend(bytes(-len(expected) % 16 + 0x2000))
         expected.extend(payload)
-    return expected == analysis
+    # Older imports contain only these blocks; keep them valid after adding
+    # separately scoped paged banks to newer analysis images.
+    if blocks and (expected == analysis or expected + bytes(-len(expected) % 16) == analysis):
+        return True
+    from . import paged_rnc_code
+
+    return bool(paged_rnc_code.verified_pages(original, analysis, blocks))
+
+
+def needs_verified_cartridge(original: bytes, blocks) -> bool:
+    """A block with a stale packed CRC cannot use the RNC template repacker."""
+    from . import rnc
+
+    for offset, _ in blocks:
+        if original[offset:offset+4] != b'RNC\x01':
+            return True
+        packed = int.from_bytes(original[offset+8:offset+12], 'big')
+        payload = original[offset+rnc.HEADER_BYTES:offset+rnc.HEADER_BYTES+packed]
+        if len(payload) != packed or rnc.crc16(payload) != int.from_bytes(original[offset+14:offset+16], 'big'):
+            return True
+    return False
 
 
 def unpack_code(rom: bytes) -> list[tuple[int, bytes]]:
@@ -569,10 +587,16 @@ def unpack_code(rom: bytes) -> list[tuple[int, bytes]]:
             try:
                 out = rnc.unpack(rom[at:at + rnc.HEADER_BYTES + packed])
             except rnc.RncError:
-                pass
-            else:
-                if _looks_like_code(out):
-                    found.append((at, out))
+                # Some loaders carry stale packed checksums. The expanded
+                # checksum still verifies every byte before this becomes code.
+                from decompassets.n64.iguana_archive import unpack_program
+
+                try:
+                    out = unpack_program(rom[at:at + rnc.HEADER_BYTES + packed])
+                except rnc.RncError:
+                    out = b''
+            if _looks_like_code(out):
+                found.append((at, out))
         at = rom.find(b"RNC\x01", at + 4)
     return sorted(found)
 
@@ -737,6 +761,7 @@ def add_segments(config: Path, workdir: Path, image: str, log=print, *, skip_rep
         extend_startup_data,
         extend_startup_descriptor,
         extend_startup_trap,
+        extend_startup_trap_nop,
         mark_boot_version,
         recover,
     )
@@ -747,8 +772,9 @@ def add_segments(config: Path, workdir: Path, image: str, log=print, *, skip_rep
     found = bridge_loaded_prologues(rom, found, loaded.get('segments', ()), taken, log)
     recover(config, rom, found, log)
     extend_startup_trap(config, rom, log, found=found)
+    extend_startup_trap_nop(config, rom, log, found=found)
     extend_startup_descriptor(config, rom, log)
-    extend_startup_data(config, rom, log)
+    extend_startup_data(config, rom, log, found=found)
     mark_boot_version(config, rom, log)
     if not packed and taken and (slots := shared_dma.read(original_rom, taken, found)):
         if shared_dma.add(config, original_rom, taken, found, slots, log):
@@ -784,7 +810,7 @@ def add_segments(config: Path, workdir: Path, image: str, log=print, *, skip_rep
                                              changed=runtime | banks | {start for start,_,_ in overlaps})
     # Corrected addresses can expose a called prologue whose frame lies beyond
     # the scanner's original alignment tail.
-    from .code_tails import bridge_called_frame
+    from .code_tails import bridge_called_frame, bridge_observed_delay_cut
     from .code_tails import complete as complete_tails
     called = set()
     for start,end,entry in (*taken, *found):
@@ -818,6 +844,21 @@ def add_segments(config: Path, workdir: Path, image: str, log=print, *, skip_rep
             for other,stop,base in found:
                 if start!=other and (start in linked or other in linked) and address<base+stop-other and base<address+end-start:
                     scoped.update((start,other))
+    before_delay_cuts = found
+    found = bridge_observed_delay_cut(rom, found, taken, called=called, witnesses=loaded.get('moved_ranges', ()),
+                                     check=getattr(log, 'check_cancel', lambda: None))
+    if len(found) < len(before_delay_cuts):
+        old_scoped, old_linked = set(scoped), set(linked)
+        for lo, hi, address in found:
+            members = {a for a,b,v in before_delay_cuts if lo <= a < b <= hi and v-a == address-lo}
+            if members & old_scoped:
+                scoped.add(lo)
+            if members & old_linked:
+                linked.add(lo)
+        starts = {lo for lo,_,_ in found}
+        scoped &= starts
+        linked &= starts
+        log(f'Recovered {len(before_delay_cuts)-len(found)} runtime-observed code bodies cut at delay slots.')
     scoped &= {start for start,_,_ in found}
     safe = inferred_overlays.safe_scopes(found, scoped, taken)
     if safe is None:
@@ -825,6 +866,15 @@ def add_segments(config: Path, workdir: Path, image: str, log=print, *, skip_rep
         log('Kept the original code mappings because independent banks would overlap the global address range.')
     else:
         scoped = safe
+    if packed and loaded.get('snapshots'):
+        # Corrected mappings expose resident callers that were not yet usable
+        # during the first runtime pass. Recheck those same captures so an
+        # independently observed bank is not lost when another bank is added.
+        found, scoped, added_late = recover_late_runtime_overlays(
+            rom, found, taken, scoped, loaded['snapshots'], sources,
+            check=getattr(log, 'check_cancel', lambda: None))
+        if added_late:
+            log(f'Recovered {added_late} more overlapping banks from the corrected mappings.')
     if linked:log(f'Corrected {len(linked)} packed code ranges using independently closed linked call targets.')
     if runtime and scoped:
         log(f'Corrected {len(runtime)} inferred code ranges using RAM-observed bytes and their internal calls.')
@@ -915,6 +965,29 @@ def add_segments(config: Path, workdir: Path, image: str, log=print, *, skip_rep
                                       loaded['decoded_programs'], log):
             return result
     return image
+
+
+def recover_late_runtime_overlays(rom, found, taken, scoped, snapshots, sources, *, check=lambda: None):
+    """Revisit captured banks after independently correcting the known mappings."""
+    from . import inferred_overlays, runtime_overlays
+
+    proposals = runtime_overlays.regions(rom, snapshots, list(taken)+list(found), check=check)
+    if sources:
+        proposals = _within_sources(proposals, sources)
+    additions = []
+    for lo, hi, base in proposals:
+        if any(a < hi and lo < b for a, b, _ in (*taken, *found, *additions)):
+            continue
+        additions.append((lo, hi, base))
+    if not additions:
+        return found, scoped, 0
+    combined = sorted(list(found)+additions)
+    candidates = set(scoped)
+    for lo, hi, base in additions:
+        candidates.add(lo)
+        candidates.update(a for a, b, v in found if base < v+b-a and v < base+hi-lo)
+    safe = inferred_overlays.safe_scopes(combined, candidates, taken)
+    return (combined, safe, len(additions)) if safe is not None else (found, scoped, 0)
 
 
 def recover_scheduled_mapping_entries(image, found, taken, log=print):
@@ -1147,6 +1220,19 @@ def _apply_overlap_scopes(config, existing, active):
                        symbol_name_format_no_rom=f'$VRAM_{name}')
 
 
+def _ambiguous_overlay_scope(body, known, runtime_banks, config, observed_scope):
+    """Keep a captured body only when an existing or separate scope resolves it."""
+    from . import runtime_scoped
+
+    lo, hi, address = body
+    overlaps = any(s.exclusive_ram_id and s.vram - s.rom_start == address - lo or
+                   s.vram - s.rom_start != address - lo and
+                   s.vram < address + hi - lo and address < s.vram + s.rom_end - s.rom_start
+                   for s in known)
+    return (overlaps and not runtime_scoped.inherited_scope(body, known) and not observed_scope
+            and not runtime_scoped.separate_runtime_scope(body, known, runtime_banks, config))
+
+
 def missed_functions(config: Path, rom: bytes, log=print, known_functions=(), *, prepare_split=None,
                      checkpoint=None, expected_config=None, executed_bodies=(), runtime_observations=()) -> list[tuple[int, int, int]]:
     """In a project that exists, the functions its split left as data that an import would now find (complete_gaps,
@@ -1194,6 +1280,10 @@ def missed_functions(config: Path, rom: bytes, log=print, known_functions=(), *,
         observed = loaded_code.find(image, rom, taken, found, log=log,
                                     stop=cancel.is_set if cancel is not None else lambda: False, inspect_dumps=inspect)
         getattr(log, 'check_cancel', lambda: None)()
+        # Scoped closure needs the later observations too: callers and their
+        # callees may only coexist after navigating past the early snapshots.
+        if samples and observed.get('snapshots'):
+            samples[0] = observed['snapshots']
         if any(0x80400000 <= vram < 0x80800000 for _, _, vram in found + inside):
             log('Checking the proposed high-memory code with an Expansion Pak as well.')
             loaded_code.find(image, rom, taken, found, log=log,
@@ -1217,6 +1307,12 @@ def missed_functions(config: Path, rom: bytes, log=print, known_functions=(), *,
                          if not any(a < bank[1] and bank[0] < b for a, b, _ in taken)]
         runtime_banks = [bank for bank in observed['segments'] + overlap_banks
                          if not loaded_code.trap_symbols(rom, [bank])]
+        resident = runtime_scoped.resident_calls(rom, known, known_functions, observed.get('snapshots', ()),
+                                                 check=getattr(log, 'check_cancel', lambda: None))
+        if resident:
+            log(f'Found {len(resident)} independently mapped overlay bodies called by resident code.')
+            found.extend(item['body'] for item in resident)
+            captured_banks.update(item['bank'] for item in resident)
     runtime_banks = sorted(set(runtime_banks) | captured_banks)
     overlap_banks = sorted(set(overlap_banks) | captured_banks)
     if runtime_banks and known_functions:
@@ -1287,11 +1383,8 @@ def missed_functions(config: Path, rom: bytes, log=print, known_functions=(), *,
         # describe the same mapping. Only differing scopes are ambiguous.
         return next(iter(scopes)) if len(scopes) == 1 else ''
 
-    ambiguous = [body for body in new if any(
-                     s.exclusive_ram_id and s.vram - s.rom_start == body[2] - body[0] or
-                     s.vram - s.rom_start != body[2] - body[0] and
-                     s.vram < body[2] + body[1] - body[0] and body[2] < s.vram + s.rom_end - s.rom_start
-                     for s in known) and not runtime_scoped.inherited_scope(body, known) and not overlap_scope(body)]
+    ambiguous = [body for body in new if _ambiguous_overlay_scope(
+        body, known, runtime_banks, cfg, overlap_scope(body))]
     if ambiguous:
         log(f'Deferred {len(ambiguous)} candidate bodies whose overlay scope is ambiguous.')
         new = [body for body in new if body not in ambiguous]
@@ -1300,6 +1393,11 @@ def missed_functions(config: Path, rom: bytes, log=print, known_functions=(), *,
                      runtime_scoped.inherited_scope((lo, hi, vram), known) or
                      overlap_scope((lo, hi, vram)) or
                      runtime_scoped.separate_runtime_scope((lo, hi, vram), known, runtime_banks, cfg)))]
+    if known_functions and any(sum(len(dump) >= 0x400000 for dump in batch) >= 2 for batch in samples):
+        log('Checking another menu path for co-resident overlay callees.')
+        additional = runtime_scoped.menu_samples(image, log)
+        if additional:
+            samples.append(additional)
     scoped = runtime_scoped.closure(rom, known, known_functions, samples, reserved=new + inside,
                                     check=getattr(log, 'check_cancel', lambda: None)) if samples else []
     bodies = [(e['rom_start'], e['rom_end'], e['vram']) for e in scoped]
@@ -1477,15 +1575,62 @@ def missed_functions(config: Path, rom: bytes, log=print, known_functions=(), *,
     return result
 
 
+def _represented_deferred(bodies, functions, image, segments, observed_entries=()):
+    """Find staged suffixes safely represented by a final, longer function."""
+    from ...arch.mips_references import references
+
+    candidates = {}
+    for body in bodies:
+        lo, hi, address = body
+        owners = [fn for fn in functions if fn.rom is not None and fn.vram is not None
+                  and fn.rom < lo < hi == fn.rom+fn.size and fn.vram+lo-fn.rom == address]
+        if len(owners) != 1:
+            continue
+        owner = owners[0]
+        if address in getattr(owner, 'entry_aliases', {}):
+            candidates[body] = owner
+            continue
+        if address in observed_entries or address.to_bytes(4, 'big') in image:
+            continue
+        candidates[body] = owner
+    if not candidates:
+        return set()
+    by_address = {}
+    for body in candidates:
+        by_address.setdefault(body[2], []).append(body)
+    for segment in segments:
+        for target, source, _ in references(image, segment.rom_start, min(segment.rom_end, len(image)), segment.vram):
+            for body in by_address.get(target, ()):
+                owner = candidates.get(body)
+                if (owner is not None and target not in getattr(owner, 'entry_aliases', {})
+                        and not owner.rom <= source < owner.rom+owner.size):
+                    candidates.pop(body, None)
+    return set(candidates)
+
+
 def finish_import(result, workdir, rom_name, console, *, symbols=None, log=print):
     """Run the verified existing-project search on the new split until it stops finding code."""
     from ...rom import runtime_memory
     from . import runtime_indirect
 
+    def note_recovery(target, bodies, *, lost=0):
+        addresses = ', '.join(f'0x{vram:X}' for _, _, vram in sorted(bodies)[:8])
+        extra = f' and {len(bodies)-8} more' if len(bodies) > 8 else ''
+        detail = f' ({addresses}{extra})' if addresses else ''
+        candidate = 'candidate' if len(bodies) == 1 else 'candidates'
+        function = 'function' if lost == 1 else 'functions'
+        impact = f' {lost} existing {function} would change.' if lost else ''
+        note = (f'Import could not safely add {len(bodies)} recovered code {candidate}{detail}.'
+                f'{impact} Use Scan for missing code to review them.')
+        target.coverage_notes = list(dict.fromkeys([*getattr(target, 'coverage_notes', []), note]))
+
+    deferred = set()
+    observed_entries = set()
     while True:
         getattr(log, 'check_cancel', lambda: None)()
         known = [(fn.rom, fn.rom + fn.size, fn.vram) for fn in result.functions
                  if fn.rom is not None and fn.vram is not None and fn.size > 0]
+        deferred.difference_update(known)
         before = result.config_path.read_text(encoding='utf-8')
         try:
             image_path = workdir / result.image
@@ -1493,6 +1638,7 @@ def finish_import(result, workdir, rom_name, console, *, symbols=None, log=print
             functions = [dict(name=fn.name, rom=fn.rom, size=fn.size, vram=fn.vram) for fn in result.functions]
             observation = console.observe_indirect_calls(image_path, image, functions, log)
             captures = runtime_indirect.validated_observations(image, observation['observations'], known)
+            observed_entries.update(body[2] for item in captures if len(body := item.get('body', ())) == 3)
             if not observation['complete']:
                 note = 'Indirect-call observation was incomplete; some code may still need review.'
                 log(note)
@@ -1505,8 +1651,24 @@ def finish_import(result, workdir, rom_name, console, *, symbols=None, log=print
             if result.config_path.read_text(encoding='utf-8') != before:
                 split.write_config_atomic(result.config_path, before)
             log(f'Kept the previous import split; additional code remains for review: {error}')
+            note = 'Import could not finish looking for additional code. Use Scan for missing code to retry.'
+            result.coverage_notes = list(dict.fromkeys([*getattr(result, 'coverage_notes', []), note]))
+            if deferred:
+                note_recovery(result, deferred)
             return result
         if not bodies:
+            if deferred:
+                has_suffix = any(fn.rom is not None and fn.vram is not None
+                                 and fn.rom < lo < hi == fn.rom+fn.size and fn.vram+lo-fn.rom == address
+                                 for lo, hi, address in deferred for fn in result.functions)
+                represented = (_represented_deferred(deferred, result.functions, image,
+                    split.segments_from_config(result.config_path), observed_entries) if has_suffix else set())
+                deferred.difference_update(represented)
+                if represented:
+                    log(f'{len(represented)} staged candidates are already represented by final function bodies.')
+                if deferred:
+                    log(f'{len(deferred)} recovered code candidates still need boundary review.')
+                    note_recovery(result, deferred)
             return result
         log(f'Import found {len(bodies)} more verified code bodies; checking the updated split.')
         try:
@@ -1522,6 +1684,7 @@ def finish_import(result, workdir, rom_name, console, *, symbols=None, log=print
                                         if fn.rom is not None}):
                 raise RomError('The previous import split could not be reproduced. Retry the import.') from error
             log(f'Kept the previous import split; the updated split needs review: {error}')
+            note_recovery(restored, deferred | set(bodies))
             return restored
         retained = {(fn.rom, fn.rom + fn.size, fn.vram) for fn in updated.functions if fn.rom is not None}
         lost = set(known) - retained
@@ -1537,15 +1700,17 @@ def finish_import(result, workdir, rom_name, console, *, symbols=None, log=print
                 raise RomError('The previous import split could not be reproduced. Retry the import.')
             log(f'Kept the previous import split: the final boundary repair changed {len(lost)} existing '
                 f'and {len(missed)} staged function(s).')
+            note_recovery(restored, deferred | set(bodies), lost=len(lost))
             return restored
         if missed:
-            log(f'Left {len(missed)} staged bod{"y" if len(missed) == 1 else "ies"} for boundary review '
-                'after the final split combined or changed them.')
+            log(f'Checking {len(missed)} staged bod{"y" if len(missed) == 1 else "ies"} after the final split '
+                'combined or changed them.')
         previous_memory = getattr(result, 'runtime_memory', None)
         evidence = runtime_memory.merge_observations(image, captures, set(bodies) & retained, previous_memory)
         updated.runtime_memory = evidence if evidence['contexts'] else previous_memory
         updated.coverage_notes = list(dict.fromkeys(getattr(result, 'coverage_notes', [])
                                                    + getattr(updated, 'coverage_notes', [])))
+        deferred.update(missed)
         result = updated
 
 

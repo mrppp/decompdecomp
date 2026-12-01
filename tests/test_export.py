@@ -86,6 +86,17 @@ def matched(platform: str, skip: tuple[str, ...] = ()) -> list[str]:
     return [f for f in FUNCTIONS if f not in NEAR_MISSES.get(platform, ()) and f not in skip]
 
 
+def test_export_uses_empty_header_for_missing_context():
+    from decompnet.rom.export import _export_headers
+
+    class Network:
+        def _contexts(self, project_id, units):
+            assert project_id == 7 and units == {'', 'level'}
+            return {'': None, 'level': {'header': 'typedef int Level;'}}
+
+    assert _export_headers(Network(), 7, {'level'}) == {'': '', 'level': 'typedef int Level;'}
+
+
 def test_export_rejudges_a_saved_match_with_an_extra_function(tmp_path, monkeypatch):
     if not _ready('n64'):
         pytest.skip('needs the N64 compiler and binutils')
@@ -950,3 +961,54 @@ def test_export_preserves_large_mips_relocation_addends(tmp_path, platform, endi
         data = ELFFile(stream).get_section_by_name('.text').data()
     assert int.from_bytes(data[:4], endian) == 0x3C168013
     assert int.from_bytes(data[4:8], endian) == 0x26D67E84
+
+
+def test_generated_resplit_cleanup_waits_for_directory_changes(tmp_path, monkeypatch):
+    import errno
+
+    from decompnet.rom import generated_cleanup as export
+
+    folder = tmp_path / 'asm'
+    folder.mkdir()
+    (folder / 'new.s').write_text('generated')
+    remove = export.shutil.rmtree
+    attempts = []
+    messages = []
+
+    def changing(path):
+        attempts.append(path)
+        if len(attempts) == 1:
+            raise OSError(errno.ENOTEMPTY, 'directory changed')
+        remove(path)
+
+    monkeypatch.setattr(export.shutil, 'rmtree', changing)
+    monkeypatch.setattr(export.time, 'sleep', lambda _: None)
+    export.clear_generated(folder, messages.append)
+    assert len(attempts) == 2
+    assert not folder.exists()
+    assert len(messages) == 1
+
+
+def test_generated_resplit_cleanup_stays_cancellable(tmp_path, monkeypatch):
+    import errno
+
+    from decompnet.rom import generated_cleanup as export
+
+    class Log:
+        checks = 0
+
+        def __call__(self, _message):
+            pass
+
+        def check_cancel(self):
+            self.checks += 1
+            if self.checks == 2:
+                raise RuntimeError('cancelled')
+
+    def changing(_path):
+        raise OSError(errno.ENOTEMPTY, 'directory changed')
+
+    monkeypatch.setattr(export.shutil, 'rmtree', changing)
+    monkeypatch.setattr(export.time, 'sleep', lambda _: None)
+    with pytest.raises(RuntimeError, match='cancelled'):
+        export.clear_generated(tmp_path / 'asm', Log())

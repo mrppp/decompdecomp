@@ -44,7 +44,13 @@ def app(tmp_path, monkeypatch):
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])) or b"{}")
             seen["requests"].append(("POST", self.path, body, self.headers.get("User-Agent")))
-            return self.answer(200, {"job": {"/api/repository-setup": "commit", "/api/repository-push": "push"}[self.path]})
+            if self.path == "/api/repository-auto-commit":
+                return self.answer(200, {"enabled": body["enabled"], "awaiting_checkout": not body["folder"],
+                                         "pending": 291})
+            if body.get("action") == "pull":
+                return self.answer(200, {"job": "pull" if body.get("review") else "pull-check"})
+            return self.answer(200, {"job": {"/api/repository-setup": "commit", "/api/repository-push": "push",
+                                             "/api/repository-sync": "sync"}[self.path]})
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -53,6 +59,12 @@ def app(tmp_path, monkeypatch):
                               "result": seen["status"]}
     seen["jobs"]["push"] = {"state": "done", "log": ["Pushed 3 commits."],
                             "result": {"status": {"destination": "origin/main"}}}
+    seen["jobs"]["sync"] = {"state": "done", "log": ["Checking func_80001000…"],
+                            "result": {"folder": "/repos/a-game", "accepted": ["f", "g"], "skipped": [{"function": "h"}],
+                                       "committed": "abcdef0123456789"}}
+    seen["jobs"]["pull-check"] = {"state": "done", "log": ["origin/main has 5 commits to pull."],
+                                  "result": {"pull_review": {"token": "reviewed", "count": 5, "merge": True}}}
+    seen["jobs"]["pull"] = {"state": "done", "log": ["Merged 5 commits from origin/main."], "result": {"pull_review": None}}
     yield seen
     server.shutdown()
 
@@ -99,3 +111,61 @@ def test_says_when_no_app_runs(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("DECOMP_HOME", str(tmp_path))
     assert cli.main(["commit", "a-game"]) == 1
     assert "isn't running" in capsys.readouterr().err
+
+
+def test_sync_runs_the_automatic_build_sync_and_reports_its_commit(app, capsys):
+    assert cli.main(["sync", "a-game"]) == 0
+    assert posts(app) == [("/api/repository-sync", {"slug": "a-game", "folder": "", "automatic": True})]
+    out = capsys.readouterr().out
+    assert "Checking func_80001000" in out and "2 match(es) added to the build, 1 skipped; committed abcdef012345" in out
+
+
+def test_sync_then_push_pushes_the_checkout_it_synced(app, capsys):
+    assert cli.main(["sync", "a-game", "--folder", "/repos/a-game", "--push"]) == 0
+    assert posts(app) == [("/api/repository-sync", {"slug": "a-game", "folder": "/repos/a-game", "automatic": True}),
+                          ("/api/repository-push", {"slug": "a-game", "folder": "/repos/a-game"})]
+    assert "pushed to origin/main" in capsys.readouterr().out
+
+
+def test_a_failed_sync_says_why_and_pushes_nothing(app, capsys):
+    app["jobs"]["sync"] = {"state": "error", "log": [], "error": "Commit or move the checkout’s existing changes."}
+    assert cli.main(["sync", "a-game", "--push"]) == 1
+    assert "Sync failed: Commit or move" in capsys.readouterr().err
+    assert [path for path, _ in posts(app)] == ["/api/repository-sync"]
+
+
+def test_auto_commit_binds_the_checkout_given(app, tmp_path, capsys):
+    assert cli.main(["auto-commit", "a-game", "--folder", str(tmp_path)]) == 0
+    assert posts(app) == [("/api/repository-auto-commit", {"slug": "a-game", "enabled": True,
+                                                           "folder": str(tmp_path.resolve())})]
+    assert "on for a-game: 291 waiting to commit" in capsys.readouterr().out
+    assert cli.main(["auto-commit", "a-game", "--off"]) == 0
+    assert posts(app)[-1][1]["enabled"] is False and "off for a-game" in capsys.readouterr().out
+
+
+PULL = {"slug": "a-game", "folder": "/saves/a-game", "action": "pull"}
+
+
+def test_pull_only_says_what_it_would_pull(app, capsys):
+    assert cli.main(["pull", "a-game"]) == 0
+    assert posts(app) == [("/api/repository-push", PULL)]
+    out = capsys.readouterr().out
+    assert "5 commits to pull" in out and "nothing was pulled: run `decomp pull a-game --yes` to merge" in out
+
+
+def test_pull_yes_confirms_exactly_what_was_checked(app, capsys):
+    assert cli.main(["pull", "a-game", "--yes"]) == 0
+    assert posts(app) == [("/api/repository-push", PULL), ("/api/repository-push", {**PULL, "review": "reviewed"})]
+    assert "Merged 5 commits" in capsys.readouterr().out
+
+
+def test_pull_with_nothing_incoming_asks_for_nothing_more(app, capsys):
+    app["jobs"]["pull-check"] = {"state": "done", "log": ["No incoming commits."], "result": {"pull_review": None}}
+    assert cli.main(["pull", "a-game", "--yes"]) == 0
+    assert posts(app) == [("/api/repository-push", PULL)] and "nothing was pulled" not in capsys.readouterr().out
+
+
+def test_a_pull_that_needs_review_says_why(app, capsys):
+    app["jobs"]["pull"] = {"state": "error", "log": [], "error": "Some changes need manual review before merging."}
+    assert cli.main(["pull", "a-game", "--yes"]) == 1
+    assert "Pull failed: Some changes need manual review" in capsys.readouterr().err
