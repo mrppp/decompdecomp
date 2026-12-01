@@ -5,6 +5,7 @@
   aliases for its modules. The console gives it the MIPS code reader its audio and fonts use (`asset_regions`).
 - rom.py: the ROM file: its byte order (.z64, .v64, .n64), header and a first guess at the compiler.
 - code.py: code splat's own look misses: segments the game loads later, and code kept compressed in the ROM.
+- paged_rnc_code.py: separately scoped paged code banks corroborated by their linked calls.
 - uso.py / uso_match.py: bounded USO text and relocations, matching and cartridge reconstruction.
 - loader_code.py: full-bank closed-body recovery with CPU call, callback and adjacency evidence.
 - runtime_scoped.py: called code corroborated in RAM despite an overlapping overlay address.
@@ -126,11 +127,15 @@ class Nintendo64(Console):
             observed = runtime_textures.observe(image, evidence['runtime_rom'], evidence.get('runtime_sha1'),
                                                 log=evidence.get('log', lambda _: None),
                                                 status=evidence.get('runtime_observation'),
-                                                context={'read_code': read, **evidence},
+                                                context={'read_code': read, **evidence, 'paired_assets': assets},
                                                 progress=kwargs.get('progress', lambda _: None))
             banks = {a['bank_offset'] for a in observed if a.get('audio_kind') == 'sample bank'}
+            enriched = {(a['offset'], a['size'], a['digest']) for a in observed
+                        if a.get('layout') == 'indexed-lzw-models' and a.get('runtime_evidence')}
             assets = [a for a in assets if not (a.get('audio_kind') in ('unresolved bank', 'sample bank')
-                                                and a['offset'] in banks)]
+                                                and a['offset'] in banks)
+                      and not (a.get('layout') == 'indexed-lzw-models'
+                               and (a['offset'], a['size'], a.get('digest')) in enriched)]
             assets += observed
         return assets
 
@@ -474,6 +479,9 @@ class Nintendo64(Console):
             from .runtime_byte_cipher import add as decode_runtime_code
 
             expanded = decode_runtime_code(config, workdir, expanded, log)
+        from . import paged_rnc_code
+
+        expanded = paged_rnc_code.add(config, workdir, image, expanded, log)
         apply(config, (workdir / expanded).read_bytes(), log)
         from .runtime_data import recover_import
 

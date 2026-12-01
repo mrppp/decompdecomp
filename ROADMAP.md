@@ -108,6 +108,8 @@
 - Done: N64 imports recover shared overlay slots from indexed DMA tables and adjacent loaders'
   cache bounds. Branches in one occupant of a shared slot cannot cut a closed function in another
   occupant. Rebuildable exports retain separate ROM placements and scoped symbols for overlapping banks.
+  Unentered post-return branch and LUI words stay as data when they split a separately called, closed frame;
+  the called entry and the cartridge bytes are retained.
   Strong, unambiguous self-call evidence also corrects inferred code placed over a sibling bank.
   Byte-matched emulator RAM ranges refine smaller inferred banks when their local calls corroborate the mapping.
   An inferred KSEG0 address beyond the console's maximum RAM can be corrected from a unique observed placement
@@ -117,6 +119,8 @@
   Existing projects can also add verified functions in independently corroborated overlapping banks: the search stages the
   affected scopes together and retains them only if the old functions and new bodies split exactly.
   Disjoint observed fragments that overlap the same existing bank share its exclusive scope.
+  Scoped caller searches also use later menu snapshots and a separate alternate path, requiring the caller and
+  callee to coexist byte for byte in two captures before a closed body can be staged.
   Named, loader-consumed directories also bound shared-slot banks; independently closed code is recovered
   inside each bank, while banks without proven code remain raw and are reported as a coverage gap.
   Reimport also keeps an unchanged, closed leaf immediately before its previous bank when two distinct
@@ -168,6 +172,9 @@
   A uniquely supported linked address is recovered when at least eight independently called bodies
   close on that mapping; a fragment without its own closed target retains its prior placement.
   Planned: review blocks whose mappings are ambiguous or exceed the bounded evidence search.
+- Done: boundary repair recognizes an unreachable alignment gap after a return in an adjacent segment with the same
+  ROM-to-RAM mapping and overlay scope. Reimport preserves independently called, byte-verified functions whose
+  entry shares the preceding return's delay slot, including their saved work and archived tail.
 - Done: N64 imports recover a whole gap between two code segments that share a mapping
   when the game's data stores the gap's start as a pointer and the gap is one balanced
   frame (a racing game's command handlers, 3.5 and 8 KB, called only through a table).
@@ -200,6 +207,8 @@
   fall inside a listed function as split evidence (`automatic_boundaries`), the browser
   build's entries, and a body that tail-jumps into the next function in its gap.
 
+- Done: passive N64 code and asset observations retry with the pure interpreter if the cached interpreter crashes;
+  partial captures are discarded and stateful or already-debugged runs are never repeated automatically.
 - A full N64 coverage scan can use the installed reversing emulator to corroborate called, closed candidates in
   an exclusive overlay slot when their caller and bytes coexist in two RAM snapshots. It reports evidence for
   review, not execution proof. It also reports an observed RAM address for a review candidate whose unique,
@@ -271,6 +280,10 @@
   returns, excluding unreferenced alignment padding. Fresh private-cartridge import
   has no boundary findings and exports an identical ROM without saved decisions.
 
+- Done: MIPS imports keep a boot string as data when an existing data symbol,
+  a direct call and a trapping boot stub establish that its printable suffix was
+  misidentified as a function. Independent entries and overlapping mappings remain.
+
 - Done: N64 imports separate a returning TLB boot stub from compiled code when
   distinct direct calls strongly agree with an established later load mapping.
   Explicit data/BSS, competing mappings and uncertain boundaries are left unchanged.
@@ -279,6 +292,11 @@
 - Done: N64 imports recover loader-indexed compressed code pages mapped through a
   TLB, together with their separately loaded data, when the loader and every page
   agree. Rebuilds verify the decoded image against the original cartridge.
+
+- Done: N64 imports also recover RNC program blocks with stale packed checksums
+  when their decoded size and checksum validate. Corrected mappings are checked
+  against runtime snapshots again to retain independently observed overlapping
+  banks; exports verify the expanded image before restoring the original cartridge.
 
 - Done: saved-match recovery eligibility scans use the current database without
   triggering implicit progress-folder exports on every project/fork lookup. Explicit
@@ -933,7 +951,7 @@ folder, `src/decompnet/consoles/<id>/`; a new console adds a column (CONTRIBUTIN
 | Closest attempt under another compiler profile kept for the next worker | ✓ ROM | ✓ ROM | ✓ ROM | ✓ ROM | — project build owns the compiler | ✓ ROM | ✓ ROM | ✓ per-file compiler | ✓ per-file compiler and flags | ✓ as PC | ✓ per-file compiler | — build owns the compiler |
 | Loader/buffer tracing, named contracts and small wrappers | ✓ MIPS / named PI DMA | ✓ MIPS static | ✓ MIPS EE EABI | — | — | ✓ shared MIPS reader | — | — original image adapter | — original image adapter | — | — original image adapter | — original image adapter |
 | Controller-guided later-scene asset observation | ✓ N64 reference emulator | — | — | — | — | — | — | — | — | — | — | ✓ N64 forks with their game image |
-| Automatic texture banks (CI4/CI8, mixed CI8 palettes, RGBA32, RGBA16 mipmaps, RNC 1/2 and byte-sum RNC banks, named four-block banks, embedded ZIP packs, textures loaded by uncompressed display lists, emulator-observed display-list textures with uniquely matched ROM pixels, I64 images in a chunked-RNC filesystem, model textures in a deflated asset table, UVTX files in a UV FORM filesystem, a texture table of back-reference-packed textures with inferred widths, display-list textures and sprites in a table of relocatable VPK0 files, image packs and model bitmaps in a party-game series' main filesystem, FLA2-packed texture banks, zlib RGBA members with stored dimensions, named textures in Iain block archives, RDP textures in paired ROM resource directories; a fork's own splat image segments, JSON asset lists and sno texture sheets) | ✓ ROM | — native formats planned | — native formats planned | — | — | — native formats planned | — | — image adapter | — image adapter | — | — image adapter | ✓ forks with the game file (N64 checked) |
+| Automatic texture banks (CI4/CI8, mixed CI8 palettes, RGBA32, RGBA16 mipmaps, RNC 1/2 and byte-sum RNC banks, named four-block banks, embedded ZIP packs, textures loaded by uncompressed display lists, bounded indexed textures in compressed model archives, group-correlated inferred sprite palettes, emulator-observed display-list textures with uniquely matched ROM pixels, I64 images in a chunked-RNC filesystem, model textures in a deflated asset table, UVTX files in a UV FORM filesystem, a texture table of back-reference-packed textures with inferred widths, display-list textures and sprites in a table of relocatable VPK0 files, image packs and model bitmaps in a party-game series' main filesystem, FLA2-packed texture banks, zlib RGBA members with stored dimensions, named textures in Iain block archives, RDP textures in paired ROM resource directories; a fork's own splat image segments, JSON asset lists and sno texture sheets) | ✓ ROM | — native formats planned | — native formats planned | — | — | — native formats planned | — | — image adapter | — image adapter | — | — image adapter | ✓ forks with the game file (N64 checked) |
 | Audio browser, filters, sortable samples and explicit WAV preparation | ✓ ROM | ✓ ROM | ✓ ROM | — | — | ✓ ROM | — | — original image adapter | — original image adapter | — | — original image adapter | — original image adapter |
 | Indexed dialogue scripts with scene and speaker browsing, verified voice playback and related cutscene scripts | ✓ ROM | — | — | — | — | — | — | — | — | — | — | — |
 | Port settings menu (Tab or F1 in the game's window; recomp-ui's menu model when built: docs/PORTING.md) | ✓ SDL3 window; RT64 window (adapter ABI 4; drawn over a real game, key presses there not yet tried); browser build (web/settings.js); — Miyoo build | — | — | — | — | — | — | — | — | — | — | — |
@@ -948,7 +966,7 @@ folder, `src/decompnet/consoles/<id>/`; a new console adds a column (CONTRIBUTIN
 | Native frame/palette/mip selection and explicit animation | ✓ ROM | — native formats planned | — native formats planned | — | — | — native formats planned | — | — original image adapter | — original image adapter | — | — original image adapter | — original image adapter |
 | Image, texture/palette and audio previews (including split libmus songs, sequenced effects and compressed multi-bank cartridge scores on N64) | ✓ ROM | ✓ ROM | ✓ ROM | — | — | ✓ ROM | — | — original image adapter | — original image adapter | — | — original image adapter | ✓ forks with the game file (N64 checked) |
 | Agent asset discovery, automatic checks, independent review and similar regions | ✓ ROM | ✓ ROM | ✓ ROM | — | — | ✓ ROM | — | — original image adapter | — original image adapter | — | — original image adapter | — original image adapter |
-| Indexed Eurocom EDL archives, texture and local-mesh previews, and companion resource tables | ✓ ROM | — | — | — | — | — | — | — | — | — | — | — |
+| Indexed Eurocom EDL archives, texture, local-mesh and point-only previews, and companion resource tables | ✓ ROM | — | — | — | — | — | — | — | — | — | — | — |
 | ROM Explorer: whole analysis image, references, clues and notes | ✓ ROM | ✓ ROM | ✓ ROM | — | — | ✓ ROM | — | — image adapter planned | — image adapter planned | — | — image adapter planned | ✓ forks with the game file (image and segments; no function references yet) |
 | Automatic guarded-return diagnostic pairs | ✓ MIPS ROM | ✓ shared MIPS reader | ✓ shared MIPS reader | — | — | ✓ shared MIPS reader | — | — return-path reader | — return-path reader | — | — return-path reader | — immutable private diagnostics |
 | Reviewed diagnostic-root deep lane | ✓ local ROM | ✓ shared ROM lane | ✓ shared ROM lane | — | — | ✓ shared ROM lane | — | — immutable file snapshot | — immutable file snapshot | — | — immutable file snapshot | — immutable file snapshot |
@@ -1993,19 +2011,38 @@ records expose local F3DEX2 meshes and levels of detail, and packed Standard MID
 BAM3 and counted big-endian TIM sprite banks expose individual textures and palettes after bounded decompression.
 Unnamed B1 relocators can establish a nearby sample-table address, including uncached cartridge addresses.
 Detached compact MIDI tables offer stereo previews when a unique validated wave bank matches the scores.
+Consecutive paged RNC code banks with independently corroborated linked calls are imported in separate overlapping scopes; unidentified bytes stay unclassified, and cartridge export verifies every expanded bank.
+Runtime-backed paged indexed tiles expose dimensions and captured palettes from complete per-tile descriptors; CI4 and RGBA5551 remain inferred. Paged grayscale sprite sequences can also expose inferred frame layouts and an optional transparent color key; original timing and transparency remain unknown.
+Captured audio event queues can also link RNC-compressed compact MIDI directories to relocated instrument banks and cartridge samples; previews are single-pass approximations, disclose skipped notes, and offer bounded later windows for longer songs. Captured active players also link paged RNC sequence directories to output-checked B1 controls; sibling sequence bank choices are inferred from note coverage.
 
 Iguana resource archives now expose CI4 and CI8 bitmap banks with palette-backed previews
-and padded texture row support. Their QMesh resources also expose wireframe geometry from
-validated vertex and triangle commands. The same archive directory pairs relocated B1 wave
-banks with compact MIDI sequences and locates DEAN commentary clips for bounded playback.
+and padded texture row support, including named banks with separate headers, pixels and palettes. Variable-sized RNC pages and two-byte-aligned typed bitmap sets also expose indexed and intensity textures. Their QMesh resources also expose wireframe geometry from
+validated vertex and triangle commands. Typed compressed geometry also exposes independently
+validated local mesh choices without an archive name; a rest pose is shown only when its
+skeleton validates, and materials and animation remain unverified. The same archive directory pairs relocated B1 wave
+banks with compact MIDI sequences and locates DEAN commentary clips for bounded playback. Frontend-first archives expose named wave banks, DEAN commentary and sequences, including archives with two-byte member alignment, padded directories and backslash paths; a bank selected by complete note coverage is identified as inferred.
 Packed archive directories also support playback using codebooks recovered from the
-checksummed program output.
+checksummed program output. Output-checksummed RNC B1 controls can identify a unique
+ADPCM sample table, including four-byte-aligned tables between checked control streams,
+with an adjustable preview rate.
 
 Audio browser now prepares selected samples without autoplay. Native libmus pointer
 banks validate tuning/loop/book graphs and uniquely fitting marked wave tables, with
 explicitly editable preview rates because the banks store none. Validated raw libmus
 tracks with a uniquely resolved wave bank have bounded stereo previews. Archived
 channel-table playback and additional bank adapters remain planned.
+Checked named LZO filesystem members, including an older inline-directory layout and
+NUL-terminated names with stale padding, also expose libmus sample banks and row-major
+indexed, intensity and RGBA16 image previews; the image interpretations are inferred
+from their stored layout. Multi-plane previews use the four-bit plane as inferred alpha
+for bounded indexed layouts or when it agrees with the direct color transparency bit,
+and otherwise disclose the unrendered plane. Named libmus songs and effects preview against their
+matching validated sample banks at an inferred playback rate; paired numbered effects can
+also use an inferred shared bank, as can songs linked by consistent ROM pointer tables.
+Original transparency and
+sequences without a resolved bank remain planned.
+Named animation archives expose validated clip counts and inferred XYZ motion paths;
+their meshes, skeleton hierarchy and packed rotation playback remain planned.
 
 The byte strip also has a rounded-square region type map using the function map renderer,
 with image/audio evidence and local 3D model classifications. Evidence-based grouping joins
@@ -2013,7 +2050,17 @@ display pages by imported data symbols or loader extents, with an ungroup contro
 comparison gallery tries common row-major formats/dimensions and palettes; a linked usage
 summary separates address references, loaders and buffer consumers. A fitted, rotatable
 wireframe viewer supports manual integer/float vertex layouts and optional index buffers.
-Captured F3DEX 1.x tasks can identify complete tiled CI8 images whose pixels and adjacent palette match checksum-validated RNC resources; previews identify ambiguous source locations. Captured F3DLX meshes can also be previewed when all vertex records match checked RNC resources; previews disclose ambiguous source locations and omit scene transforms, materials and animation.
+Runtime-backed chunked RNC scene files can expose local models after validating nested directories, vertex relocations and closed display lists. Supported CI4/CI8 textures, per-corner UVs and primitive colors follow bounded material commands; linked material images are also selectable in the texture browser, and unsupported materials fall back to neutral geometry. Lighting, combiner effects, scene placement and animation remain incomplete.
+
+When an entire ordered triangle topology uniquely links a packed-frame capture to a scene model, the model browser also offers the captured pose with the scene's static textures and UVs. These are sampled poses, not reconstructed animation clips.
+
+Some packed vertex sources also carry frame groups whose generated lookup table matches captured RAM. The browser can play their source vertices with the scene's static materials at an adjustable preview rate; original timing, interpolation and scene placement remain incomplete.
+
+Output-checked RNC streams containing 8-bit FLC files expose their embedded animation frames, with bounded palette, byte-run and word-delta decoding. Their presence in a cartridge does not establish runtime use or transparency.
+
+Captured CI4 pixels and palettes can also identify bounded records in chunked RNC streams whose chunk size is uniquely implied by their stored count; the stream has no verified checksum, so the complete captured match supplies the evidence.
+
+Captured F3DEX 1.x tasks can identify complete tiled CI8 images whose pixels and adjacent palette match checksum-validated RNC resources; previews identify ambiguous source locations. Captured indexed tiles also follow the RDP palette-lookup mode when it overrides a tile format; complete CI4 pixels and adjacent palettes are matched to checked RNC resources. Captured F3DLX meshes can also be previewed when all vertex records match checked RNC resources; indexed packed frames can corroborate captured interpolated poses with neutral materials; mixed-matrix meshes use their captured view-space transforms, and local and view-space meshes show vertex colours where lighting and fog were disabled. View-space meshes link CI4 textures where the captured sampler and vertex coordinates are supported and the pixels and palette match a checked resource, including single-matrix meshes. When most source palette colours agree, previews can also show observed runtime palette changes and identify them as captured. Previews disclose ambiguous sources. Captured F3DEX 1.x views also link CI8 tiles when complete vertices, pixels and palettes match decoded paired resources, including separately indexed members, with requested later scenes and distinct views prioritized, up to 256 captured entries, and a notice when the capture limit omits views; compressed indexed texture banks with per-image palettes also preview from bounded streams; other materials, lighting and animation remain incomplete. Captured triangles can also identify generated local geometry when many distinct positions match a checked RefPack resource; generated attributes, transforms and materials remain unverified.
 
 Texture and geometry settings persist as local annotations. Embedded ZIP texture packs now
 validate member CRCs and complete trailer-count layouts, with per-texture, palette and frame

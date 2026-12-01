@@ -131,7 +131,9 @@ class SplitResult:
     analysis_base: str = ""
     analysis_banks: dict[str, int] = field(default_factory=dict)
     retained_join_archives: set[str] = field(default_factory=set)
+    retained_join_heads: set[str] = field(default_factory=set)
     runtime_memory: dict | None = None
+    boundary_excluded: list[tuple[int, int, int]] = field(default_factory=list)
 
 
 def segments_from_config(path: Path) -> list[Segment]:
@@ -912,6 +914,14 @@ def split_rom(workdir: Path, rom_name: str = "rom.z64", console=None, picked: Pi
     return _finish_split(workdir, rom_name, config, image, console, compiler, gp, out, symbols, log)
 
 
+def _function_assembly(workdir):
+    """Read both Splat output trees, including assembly paired with existing source."""
+    for root in (workdir / "asm" / "nonmatchings", workdir / "asm" / "matchings"):
+        for pattern, depth in (("*/*.s", 1), ("*/*/*.s", 2)):
+            for path in sorted(root.glob(pattern)):
+                yield path, path.parent.name if depth == 1 else path.parent.parent.name
+
+
 def _finish_split(workdir, rom_name, config, image, console, compiler, gp, out, symbols, log):
     """Disassemble a prepared config and build the usual repaired split result."""
     big_endian = console.big_endian
@@ -924,18 +934,13 @@ def _finish_split(workdir, rom_name, config, image, console, compiler, gp, out, 
 
     functions = []
     inline_data = set()
-    for path in sorted((workdir / "asm" / "nonmatchings").glob("*/*.s")):
-        fn = parse_function(path, path.parent.name, big_endian)
+    for path, segment in _function_assembly(workdir):
+        fn = parse_function(path, segment, big_endian)
         if fn is not None:
             functions.append(fn)
         else:
-            inline_data.update((item.rom, item.vram) for item in parse_data(path) if item.rom is not None and item.size)
-    for path in sorted((workdir / "asm" / "nonmatchings").glob("*/*/*.s")):  # per-file subfolders
-        fn = parse_function(path, path.parent.parent.name, big_endian)
-        if fn is not None:
-            functions.append(fn)
-        else:
-            inline_data.update((item.rom, item.vram) for item in parse_data(path) if item.rom is not None and item.size)
+            inline_data.update((item.rom, item.vram) for item in parse_data(path)
+                               if item.rom is not None and item.size)
     seen: dict[str, int] = {}  # name -> where it is in the image
     unique = []
     rom = (workdir / image).read_bytes()
@@ -955,8 +960,15 @@ def _finish_split(workdir, rom_name, config, image, console, compiler, gp, out, 
     from .automatic_boundaries import repair
 
     segments = segments_from_config(config)
-    unique = repair(unique, data, rom, console, segments, symbols=symbols or (), log=log, inline_data=inline_data)
+    excluded = []
+    unique = repair(unique, data, rom, console, segments, symbols=symbols or (), log=log, inline_data=inline_data,
+                    excluded=excluded)
     unique = merge_switch_cases(unique, data, rom, big_endian, segments)
+    # A later repair can recover code over a former gap; only retain exclusions
+    # that remain outside every function in the same ROM-to-RAM mapping.
+    excluded = [(lo, vram, size) for lo, vram, size in excluded if not any(
+        fn.rom is not None and fn.vram-fn.rom == vram-lo and fn.rom < lo+size and lo < fn.rom+fn.size
+        for fn in unique)]
     if not unique:
         raise RomError("splat found no functions; the code may be compressed or use an unusual boot layout")
     segments = segments_from_config(config)
@@ -966,15 +978,16 @@ def _finish_split(workdir, rom_name, config, image, console, compiler, gp, out, 
 
     coverage = workdir / 'analysis-coverage.json'
     notes = json.loads(coverage.read_text(encoding='utf-8')) if coverage.is_file() else []
-    return SplitResult(unique, data, segments, named_symbols(workdir), config, compiler, out, console.id, gp, image, notes)
+    return SplitResult(unique, data, segments, named_symbols(workdir), config, compiler, out, console.id, gp, image,
+                       notes, boundary_excluded=excluded)
 
 
 def resplit_prepared(workdir: Path, rom_name: str, console, previous: SplitResult, *, symbols=None, log=print):
     """Re-read an import's verified config without recreating it or rediscovering its code segments."""
-    import shutil
+    from .generated_cleanup import clear_generated
 
     # Splat may leave files for functions removed by a new boundary. The import workdir is private.
-    shutil.rmtree(workdir / 'asm', ignore_errors=True)
+    clear_generated(workdir / 'asm', log)
     return _finish_split(workdir, rom_name, previous.config_path, previous.image, console,
                          previous.compiler, previous.gp, previous.log, symbols, log)
 

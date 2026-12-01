@@ -64,7 +64,9 @@ def _inputs(cfg, source, dest):
 
 def _functions(root):
     result = {}
-    for path in (root / 'asm' / 'nonmatchings').rglob('*.s'):
+    paths = (path for kind in ('nonmatchings', 'matchings')
+             for path in (root / 'asm' / kind).rglob('*.s'))
+    for path in paths:
         fn = split.parse_function(path, path.parent.name)
         if fn is None:
             continue  # Splat also writes inline data as assembly files.
@@ -74,6 +76,40 @@ def _functions(root):
             raise ValueError('the split produced competing functions at one ROM address')
         result[key] = value
     return result
+
+
+def _repaired_functions(root, image, log):
+    """Apply the import's proven boundary repairs before rejecting split candidates."""
+    from ... import consoles
+    from ...rom import automatic_boundaries
+
+    functions, data, inline_data = [], [], set()
+    for path, segment in split._function_assembly(root):
+        fn = split.parse_function(path, segment)
+        if fn is not None:
+            functions.append(fn)
+        else:
+            inline_data.update((item.rom, item.vram) for item in split.parse_data(path)
+                               if item.rom is not None and item.size)
+    seen, unique = {}, []
+    for fn in sorted(functions, key=lambda item: (item.segment, item.vram)):
+        if fn.name in seen:
+            if seen[fn.name] == fn.rom:
+                continue
+            fn.name = f'{fn.segment}_{fn.name}'
+            if fn.name in seen:
+                continue
+        seen[fn.name] = fn.rom
+        split._complete_delay_slot(fn, image, True)
+        unique.append(fn)
+    for path in (root / 'asm' / 'data').rglob('*.s'):
+        data.extend(split.parse_data(path))
+    segments = split.segments_from_config(root / 'game.yaml')
+    repaired = automatic_boundaries.repair(unique, data, image, consoles.get('n64'), segments,
+                                            log=log, inline_data=inline_data)
+    repaired = split.merge_switch_cases(repaired, data, image, True, segments)
+    return {(fn.rom, fn.vram): (fn.size, b''.join(line.word.to_bytes(4, 'big') for line in fn.lines))
+            for fn in repaired if fn.rom is not None}
 
 
 def _delay_slot_entries(root, known, image, functions):
@@ -267,7 +303,8 @@ def verify(config, image, proposed, candidates, log, *, prepare=None, quiet=Fals
                 results.append(result)
             before, after = results
             if prepare is None:
-                changed = any(after.get(key) != body for key, body in before.items())
+                changed = [dict(rom_offset=lo, vram=address, size=body[0])
+                           for (lo, address), body in before.items() if after.get((lo, address)) != body]
             else:
                 changed = [row for row in known if
                            (before.get((row['rom_offset'], row['vram'])) is None or
@@ -275,13 +312,20 @@ def verify(config, image, proposed, candidates, log, *, prepare=None, quiet=Fals
                            and after.get((row['rom_offset'], row['vram'])) !=
                            (row['size'], image[row['rom_offset']:row['rom_offset'] + row['size']])]
             if changed:
-                if prepare is not None and on_conflict is not None:
+                if on_conflict is not None:
                     on_conflict(changed)
                 raise ValueError('the staged split changed or removed an existing function')
-            for item in candidates:
-                lo, hi, address = item['rom_start'], item['rom_end'], item['vram']
-                if after.get((lo, address)) != (hi - lo, image[lo:hi]):
-                    raise ValueError(f'the staged split could not reproduce the body at ROM {lo:#x}')
+            # Splat can split a recovered function at a loop continuation that
+            # the normal import repair subsequently joins. Try that same
+            # repair only when raw output cannot reproduce a candidate.
+            missing = [item for item in candidates if after.get((item['rom_start'], item['vram'])) !=
+                       (item['rom_end'] - item['rom_start'], image[item['rom_start']:item['rom_end']])]
+            if missing:
+                repaired = _repaired_functions(root, image, log)
+                for item in missing:
+                    lo, hi, address = item['rom_start'], item['rom_end'], item['vram']
+                    if repaired.get((lo, address)) != (hi - lo, image[lo:hi]):
+                        raise ValueError(f'the staged split could not reproduce the body at ROM {lo:#x}')
             check()
             return True
     except (RomError, ValueError, OSError) as error:
