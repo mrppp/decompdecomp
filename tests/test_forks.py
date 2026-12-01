@@ -130,6 +130,8 @@ def test_macos_docker_only_project_routes_make_through_container(tmp_path, monke
     (tmp_path / "README.md").write_text("- Docker only\n    - Linux\n    - macOS\n")
     (tmp_path / "Makefile").write_text("all:\n\t@true\n")
     monkeypatch.setattr(project_module.sys, "platform", "darwin")
+    # No systemd-run probe: on Linux it would go through the stand-in Popen below.
+    monkeypatch.setattr("decompnet.limits._systemd_run", lambda: None)
     fp = ForkProject(tmp_path)
     assert fp._docker_only_macos()
     monkeypatch.setattr(ForkProject, "_prepare_docker", lambda *_: None)
@@ -2013,6 +2015,7 @@ def test_make_is_told_the_iconv_decompdecomp_has_when_the_makefile_wants_homebre
     assert module._iconv_override(tmp_path, [shim], "") is None
 
 
+@pytest.mark.skipif(Path("/usr/include/crypt.h").exists(), reason="this machine has crypt.h, so no stand-in is written")
 def test_a_mac_gets_a_stand_in_for_a_linux_only_header_a_project_tool_includes(tmp_path):
     """Perfect Dark's tools/mkrom includes <crypt.h> (glibc's) from its gzip code and uses nothing in it."""
     from decompnet.forks import project as module

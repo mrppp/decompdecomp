@@ -144,11 +144,26 @@ def test_expand_basic_image_rejects_a_truncated_body(tmp_path: Path):
         scratch.expand_basic_image(data, xex, fmt)
 
 
-def test_expand_basic_image_rejects_a_block_table_that_does_not_fill_the_image():
-    blocks = [(6, 2)]  # 8 bytes of image, but the header declares IMAGE_SIZE
-    data = _xex2(b"abcdef", IMAGE_SIZE, blocks=blocks, compression=1)
+def test_expand_basic_image_zero_fills_what_the_block_table_leaves():
+    # The console fills the rest of the image with zeros, and won't start a title whose last block ends in them,
+    # so packers (xsdk's elf2xex.py, XexTool) stop the table short of the image size.
+    data = _xex2(b"abcdef", IMAGE_SIZE, blocks=[(6, 2)], compression=1)
     xex = scratch.read_xex2(data)
-    with pytest.raises(ForkError, match="expands to"):
+    image = scratch.expand_basic_image(data, xex, scratch.read_file_format(data, xex))
+    assert image == b"abcdef" + bytes(IMAGE_SIZE - 6)
+
+
+def test_expand_basic_image_rejects_a_block_table_past_the_image():
+    data = _xex2(b"abcdef", IMAGE_SIZE, blocks=[(6, IMAGE_SIZE)], compression=1)
+    xex = scratch.read_xex2(data)
+    with pytest.raises(ForkError, match="expands past"):
+        scratch.expand_basic_image(data, xex, scratch.read_file_format(data, xex))
+
+
+def test_expand_basic_image_rejects_an_empty_block_table():
+    data = _xex2(b"abcdef", IMAGE_SIZE, blocks=[], compression=1)
+    xex = scratch.read_xex2(data)
+    with pytest.raises(ForkError, match="no blocks"):
         scratch.expand_basic_image(data, xex, scratch.read_file_format(data, xex))
 
 

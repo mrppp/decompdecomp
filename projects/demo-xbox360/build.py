@@ -31,6 +31,9 @@ SDK_DEFAULT = "/home/phil/Projects/xsdk"
 # xsdk's recorded target flags (the C++-only -fno-exceptions/-fno-rtti don't apply to this C demo).
 CFLAGS = ("-O2", "-mcpu=cell", "-fno-pic", "-mcall-xsdk", "-ffreestanding", "-fno-builtin")
 LDFLAGS = ("-static", "-nostdlib")
+# What libxsdk.a itself calls comes from the compiler's own newlib and libgcc (as in xsdk's Makefile). Grouped,
+# because they and libxsdk.a refer to each other.
+LIBS = ("-lc", "-lm", "-lgcc")
 
 
 def tool_paths() -> tuple[Path, Path]:
@@ -68,7 +71,8 @@ def main() -> None:
     BUILD.mkdir(exist_ok=True)
     obj, elf, game = BUILD / "demo.o", BUILD / "demo.elf", BUILD / "demo.xex"
     for cmd in ([str(gcc), *CFLAGS, "-c", str(HERE / "demo.c"), "-o", str(obj)],
-                [str(gcc), *LDFLAGS, f"-T{link_script}", str(obj), str(library), "-o", str(elf)],
+                [str(gcc), *LDFLAGS, f"-T{link_script}", str(obj),
+                 "-Wl,--start-group", str(library), *LIBS, "-Wl,--end-group", "-o", str(elf)],
                 [sys.executable, str(packer), str(elf), str(game)]):
         subprocess.run(capped(cmd), check=True, timeout=120)
     write_key(game, elf)
