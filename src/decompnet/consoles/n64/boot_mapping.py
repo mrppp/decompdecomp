@@ -94,7 +94,10 @@ def _rsp_trap(cfg, rom, at, vram, call, padding, callers):
     """A terminal boot trap immediately before a verified RSP graphics program."""
     from .rsp_prefix import graphics_spans
 
-    if (padding >> 26 != 0x23 or not (padding >> 16) & 31 or vram in callers or vram+4 in callers
+    # A stale partial-store word can also fill the slot before the verified
+    # graphics bootstrap. Neither word may be an independently entered CPU
+    # instruction; the checks below retain calls, branches and pointers.
+    if (padding >> 26 not in (0x23, 0x2a) or not (padding >> 16) & 31 or vram in callers or vram+4 in callers
             or any(struct.pack('>I', address) in rom for address in (vram, vram+4))
             or not any(start == at+8 for start, _ in graphics_spans(rom))):
         return False
@@ -208,6 +211,80 @@ def extend_startup_trap(config: Path, rom: bytes, log=print, *, found=()) -> boo
     return True
 
 
+def extend_startup_trap_nop(config: Path, rom: bytes, log=print, *, found=()) -> bool:
+    """Keep a trap's following NOP in boot code before a run of return stubs.
+
+    A debugger or exception handler could resume after BREAK, so retain the
+    original instruction in the boot assembly instead of classifying it as
+    unreachable padding or a separate function.
+    """
+    cfg = yaml.safe_load(config.read_text(encoding='utf-8'))
+    if not _extend_startup_trap_nop(cfg, rom, found):
+        return False
+    config.write_text(yaml.safe_dump(cfg, sort_keys=False, default_flow_style=None), encoding='utf-8')
+    log('Kept the post-trap instruction in the boot assembly before the return stubs.')
+    return True
+
+
+def _extend_startup_trap_nop(cfg, rom, found=()):
+    from ...arch.mips_references import references
+
+    layout = segments_from_config_data(cfg)
+    entry = next((segment for segment in layout if segment.name == 'entry'), None)
+    main = next((segment for segment in layout if segment.name == 'main'), None)
+    if entry is None or main is None or entry.rom_end != main.rom_start:
+        return False
+    by_name = {row.get('name'): row for row in cfg['segments'] if isinstance(row, dict)}
+    raw_entry, raw_main = by_name['entry'], by_name['main']
+    lo, at, address = entry.rom_start, main.rom_start, main.vram
+    if (not 0x1000 <= lo < at-12 < at+36 <= min(0x2000, len(rom))
+            or raw_entry.get('subsegments') != [[lo, 'hasm']]
+            or raw_main.get('subsegments') != [[at, 'c', 'main']]
+            or raw_main.get('follows_vram') != 'entry' or raw_main.get('bss_size')
+            or entry.vram-lo != address-at or (address+4) % 16):
+        return False
+    call, delay, trap, nop = struct.unpack_from('>4I', rom, at-12)
+    if (call >> 26 != 3 or delay or trap & 0xfc00003f != 0x0d or nop
+            or rom[at+4:at+36] != struct.pack('>8I', *([JR_RA, 0]*4))):
+        return False
+    # A separately named pointer or direct/materialized target still needs its
+    # own entry. Scan independently discovered mappings too, including bytes
+    # the first split did not make into functions.
+    needle = address.to_bytes(4, 'big')
+    if any(match.start() % 4 == 0 for match in re.finditer(re.escape(needle), rom)):
+        return False
+    mappings = {(segment.rom_start, segment.rom_end, segment.vram) for segment in layout}
+    mappings.update((start, end, vram) for start, end, vram, *_ in found)
+    if any(vram <= address < vram+end-start and vram-start != address-at
+           for start, end, vram, *_ in found):
+        return False
+    if any(target == address for start, end, vram in mappings if 0 <= start < end <= len(rom)
+           for target, _, _ in references(rom, start, end, vram)):
+        return False
+    if any(segment is not entry and segment is not main and segment.contains(address, 4) for segment in layout):
+        return False
+    raw_main.update(start=at+4, vram=address+4, subsegments=[[at+4, 'c', 'main']])
+    return True
+
+
+def preserved_startup_trap_nop(cfg, rom, offset, vram, size):
+    """Recheck the boot proof before archiving a superseded standalone entry."""
+    import copy
+
+    if size != 4:
+        return False
+    candidate = copy.deepcopy(cfg)
+    entries = {s.get('name'): s for s in candidate['segments'] if isinstance(s, dict)}
+    main = entries.get('main')
+    if not main or main.get('start') != offset + 4 or main.get('vram') != vram + 4:
+        return False
+    subsegments = main.get('subsegments') or []
+    if not subsegments or subsegments[0] != [offset + 4, 'c', 'main']:
+        return False
+    main.update(start=offset, vram=vram, subsegments=[[offset, 'c', 'main']])
+    return _extend_startup_trap_nop(candidate, rom)
+
+
 def extend_startup_descriptor(config: Path, rom: bytes, log=print) -> bool:
     """Keep a printable word after a terminal trap with the boot assembly."""
     cfg = yaml.safe_load(config.read_text(encoding='utf-8'))
@@ -248,7 +325,7 @@ def extend_startup_descriptor(config: Path, rom: bytes, log=print) -> bool:
     return True
 
 
-def extend_startup_data(config: Path, rom: bytes, log=print) -> bool:
+def extend_startup_data(config: Path, rom: bytes, log=print, *, found=()) -> bool:
     """Keep the terminator of a boot data string on the data side of the split."""
     from ...arch.mips_code_recovery import called_extent
 
@@ -265,15 +342,62 @@ def extend_startup_data(config: Path, rom: bytes, log=print) -> bool:
     if (not 0x1000 < at < 0x2000 or (address+4)%16 or end > len(rom)
             or raw_main.get('follows_vram') != 'entry' or raw_main.get('subsegments') != [[at, 'c', 'main']]
             or not data or not isinstance(data[0], list) or data[0][1:2] != ['data']
-            or not data[0][0] <= at-4 or entry.vram-entry.rom_start != address-at
-            or not re.fullmatch(rb'[A-Za-z]{3}\x00', rom[at:at+4])
-            or address.to_bytes(4, 'big') in rom):
+            or not entry.rom_start < data[0][0] <= at-4 or (data[0][0]-entry.rom_start) % 4
+            or entry.vram-entry.rom_start != address-at):
         return False
     targets = set(jal_targets((word for word, in struct.iter_unpack('>I', rom[at:end])), address))
-    if address in targets or address+4 not in targets:
+    entry_end = data[0][0]
+    entry_targets = set(jal_targets((word for word, in struct.iter_unpack(
+        '>I', rom[entry.rom_start:entry_end])), entry.vram))
+    trailing = rom[at:at+4]
+    terminated = bool(re.fullmatch(rb'[A-Za-z]{3}\x00', trailing))
+    # Some boot descriptors terminate at the start of this word and have
+    # three more printable bytes before the aligned, directly called frame.
+    prefixed = (rom[at-4:at-3] == b'\0' and all(32 <= byte < 127 for byte in rom[at-8:at-4] + rom[at-3:at+4])
+                and at-entry_end >= 8
+                and address+4 in entry_targets)
+    if not (terminated or prefixed) or address in targets | entry_targets or address+4 not in targets | entry_targets:
         return False
     if not called_extent(rom, at+4, end, address+4, cpu='vr4300'):
         return False
+    mappings = [(segment.rom_start, segment.rom_end, segment.vram) for segment in layout]
+    mappings.extend(found)
+    needle = address.to_bytes(4, 'big')
+    offset = rom.find(needle)
+    while offset >= 0:
+        # A byte sequence straddling instructions in an independently called,
+        # closed function is not an address word. All other occurrences remain
+        # possible data pointers and protect the original boundary.
+        explained = False
+        if prefixed:
+            for lo, hi, vram in mappings:
+                if not (0 <= lo <= offset and offset+4 <= hi <= len(rom) and (offset-lo) % 4):
+                    continue
+                code = rom[lo:hi]
+                if len(code) % 4:
+                    continue
+                calls = set(jal_targets((word for word, in struct.iter_unpack('>I', code)), vram))
+                for target in calls:
+                    start = lo + target - vram
+                    if not max(lo, offset-4096) <= start <= offset-4 or start % 4:
+                        continue
+                    if not is_frame(struct.unpack_from('>I', rom, start)[0]):
+                        continue
+                    size = called_extent(rom, start, hi, target, cpu='vr4300')
+                    if size and start+size >= offset+4:
+                        explained = True
+                        break
+                if explained:
+                    break
+        if not explained:
+            return False
+        offset = rom.find(needle, offset+1)
+    if prefixed:
+        from ...arch.mips_references import references
+
+        if any(target == address for lo, hi, vram in mappings if 0 <= lo < hi <= len(rom)
+               for target, _, _ in references(rom, lo, hi, vram)):
+            return False
     raw_main.update(start=at+4, vram=address+4, subsegments=[[at+4, 'c', 'main']])
     config.write_text(yaml.safe_dump(cfg, sort_keys=False, default_flow_style=None), encoding='utf-8')
     log('Kept the boot data string before the first called frame.')

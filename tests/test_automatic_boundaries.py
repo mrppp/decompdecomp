@@ -850,8 +850,62 @@ def test_multiword_alignment_between_a_return_and_an_aligned_frame(protect, fill
     words = [0x03e00008, 0, fill, 0x00000021] + BODY
     image, functions, segments = fixture(words, cuts=(0,8,16,len(words)*4))
     symbols = [f'entry = 0x{BASE+12:08X};'] if protect else ()
-    result = repair(functions, [], image, consoles.get('n64'), segments, symbols=symbols)
+    excluded = []
+    result = repair(functions, [], image, consoles.get('n64'), segments, symbols=symbols, excluded=excluded)
     assert [fn.rom for fn in result] == ([0,8,16] if protect else [0,16])
+    assert excluded == ([] if protect else [(8, BASE+8, 8)])
+
+
+@pytest.mark.parametrize('previous,removed', [('adjacent', True), ('mapping', False), ('scope', False),
+                                              ('gap', False)])
+def test_alignment_after_return_in_a_previous_linear_segment(previous, removed):
+    from decompnet.rom.automatic_boundaries import multiword_alignment
+
+    words = [0x03e00008, 0, 0x00040000, 0x00000021] + BODY
+    image, functions, _ = fixture(words, cuts=(0, 8, 16, len(words)*4))
+    first = Segment('previous', 0, 4 if previous == 'gap' else 8,
+                    BASE+0x1000 if previous == 'mapping' else BASE,
+                    'other' if previous == 'scope' else 'slot')
+    segments = [first, Segment('next', 8, len(image), BASE+8, 'slot')]
+    gaps = multiword_alignment(functions, image, 'big', lambda fn: (0 if fn.rom < 8 else 1, ''),
+                               set(), {}, set(), [], segments, consoles.get('n64'))
+    assert ((8, BASE+8) in gaps) == removed
+
+
+@pytest.mark.parametrize('call_count,different_mapping,removed', [(2, False, True), (1, False, False), (2, True, False)])
+def test_long_prologue_alignment_requires_two_calls_in_same_mapping(call_count, different_mapping, removed):
+    from decompnet.rom.automatic_boundaries import multiword_alignment
+
+    target = BASE + 16
+    call = 0x0c000000 | ((target >> 2) & 0x3ffffff)
+    body = [0x24020001] * 7 + BODY
+    caller = [call, 0] * call_count + [0x03e00008, 0]
+    words = [0x03e00008, 0, 0x00040000, 0x00000021] + body + caller
+    end = 16 + len(body) * 4
+    image, functions, segments = fixture(words, cuts=(0, 8, 16, end, len(words) * 4))
+    if different_mapping:
+        functions[-1] = replace(functions[-1], vram=functions[-1].vram + 0x1000)
+    gaps = multiword_alignment(functions, image, 'big', lambda fn: (0, ''), set(), {}, set(), [],
+                               segments, consoles.get('n64'))
+    assert ((8, BASE + 8) in gaps) == removed
+
+
+@pytest.mark.parametrize('reference,removed', [('sibling', True), ('other', False), ('same', False),
+                                               ('sibling_pointer', False)])
+def test_alignment_ignores_only_references_owned_by_a_sibling_bank(reference, removed):
+    from decompnet.rom.automatic_boundaries import multiword_alignment
+
+    words = [0x03e00008, 0, 0x00040000, 0x00000021] + BODY
+    image, functions, _ = fixture(words, cuts=(0, 8, 16, len(words)*4))
+    end = len(image)
+    segments = [Segment('bank', 0, end, BASE, 'slot'),
+                Segment('sibling', end, 2*end, BASE, 'slot' if reference.startswith('sibling') else 'other')]
+    source = 0 if reference == 'same' else end
+    branch = (0x10000000 | ((BASE+12-(BASE+4))//4)).to_bytes(4, 'big')
+    sibling = (bytes(4) if reference == 'sibling_pointer' else branch) + image[4:]
+    gaps = multiword_alignment(functions, image+sibling, 'big', lambda fn: (0, ''), set(),
+                               {BASE+12: {(source, 'branch')}}, set(), [], segments, consoles.get('n64'))
+    assert ((8, BASE+8) in gaps) == removed
 
 
 @pytest.mark.parametrize('independent', [False, True])
@@ -1474,6 +1528,49 @@ def test_continuation_join_is_kept_without_other_repairs():
     assert any('Joined 1 unentered framed continuations' in line for line in logs)
 
 
+@pytest.mark.parametrize('case', ['valid', 'named', 'stack_load', 'transfer', 'frame_mismatch'])
+def test_float_load_scheduled_before_frame_can_join_unentered_continuation(case):
+    first = 0xc7a80000 if case == 'stack_load' else 0xc4e80000  # lwc1 from $sp or $a3
+    tail = 0x08000410 if case == 'transfer' else 0xe7a60004
+    restore = 0x27bd0020 if case == 'frame_mismatch' else 0x27bd0028
+    words = [first, 0x27bdffd8, 0xf7b80020, tail, 0x46001007, 0xd7b80020, 0x03e00008, restore]
+    image, functions, segments = fixture(words, cuts=(0, 16, 32))
+    symbols = [f'other_entry = 0x{BASE+16:08X};'] if case == 'named' else ()
+    result = repair(functions, [], image, consoles.get('n64'), segments, symbols=symbols)
+    if case == 'valid':
+        assert [(fn.rom, fn.size) for fn in result] == [(0, 32)]
+        assert b''.join(line.word.to_bytes(4, 'big') for line in result[0].lines) == image
+    else:
+        assert any(fn.rom == 16 for fn in result)
+
+
+@pytest.mark.parametrize('case', ['alignment', 'called_tail', 'called_alignment', 'named_tail'])
+def test_removed_call_like_alignment_does_not_protect_a_later_continuation(case):
+    def call(offset):
+        return 0x0c000000 | (((BASE + offset) >> 2) & 0x3ffffff)
+
+    previous = [0x27bdffe0, 0xafbf001c, 0x8fbf001c, 0x03e00008, 0x27bd0020]
+    filler = [call(52)]
+    other = [0x8fa20010, 0x03e00008, 0]
+    head = [0xc4e80000, 0x27bdffd8, 0xf7b80020, 0xe7a60004]
+    tail = [0x46001007, 0xd7b80020, 0x03e00008, 0x27bd0028]
+    driver = [call(24), 0, call(36), 0]
+    if case == 'called_tail':
+        driver += [call(52), 0]
+    elif case == 'called_alignment':
+        driver += [call(20), 0]
+    driver += [0x03e00008, 0]
+    words = previous + filler + other + head + tail + driver
+    image, functions, segments = fixture(words, cuts=(0, 20, 24, 36, 52, 68, len(words)*4))
+    symbols = [f'other_entry = 0x{BASE+52:08X};'] if case == 'named_tail' else ()
+    result = repair(functions, [], image, consoles.get('n64'), segments, symbols=symbols)
+    if case == 'alignment':
+        assert next(fn for fn in result if fn.rom == 36).size == 32
+        assert not any(fn.rom == 52 for fn in result)
+    else:
+        assert any(fn.rom == 52 for fn in result)
+
+
 @pytest.mark.parametrize('case', ['valid', 'named', 'nonzero_padding', 'not_called', 'bad_constant'])
 def test_leading_constant_before_called_frame_is_left_in_image(case):
     call = 0x0c000000 | (((BASE+32 if case != 'not_called' else BASE+64)>>2)&0x3ffffff)
@@ -1539,6 +1636,25 @@ def test_global_initializer_falls_through_to_a_closed_frame(case):
         assert result[0].entry_aliases == {BASE+16: f'func_{BASE+16:08X}'}
     else:
         assert any(fn.rom == 16 for fn in result)
+
+
+@pytest.mark.parametrize('case', ['valid', 'interior', 'saved_float', 'store', 'unclosed', 'data'])
+def test_float_setup_falls_through_to_a_closed_frame(case):
+    prefix = [0x3c013e22, 0x3421f984, 0x44810000, 0, 0x46006302,
+              0x3c018001, 0xd4202000, 0x46006321, 0x46206302]
+    if case == 'saved_float': prefix[2] = 0x4481a000
+    if case == 'store': prefix[3] = 0xaca40000
+    tail = list(BODY)
+    if case == 'unclosed': tail[-1] = 0
+    image, functions, segments = fixture(prefix+tail, cuts=(0, 36, 68))
+    symbols = [f'interior = 0x{BASE+4:08X};'] if case == 'interior' else ()
+    data = [DataSymbol('overlap', BASE+8, 8, 4, 'data')] if case == 'data' else []
+    result = repair(functions, data, image, consoles.get('n64'), segments, symbols=symbols)
+    if case == 'valid':
+        assert [(fn.rom, fn.size) for fn in result] == [(0, 68)]
+        assert result[0].entry_aliases == {BASE+36: f'func_{BASE+36:08X}'}
+    else:
+        assert any(fn.rom == 36 for fn in result)
 
 
 @pytest.mark.parametrize('case', ['moves', 'not_moves', 'interior', 'head_interior', 'data'])
@@ -1781,6 +1897,24 @@ def test_stale_code_copy_between_return_and_called_frame(case):
     found = stale_code_copies(functions, image, 'big', consoles.get('n64'), segments, owner, set(),
                               references, calls, [])
     assert ((ghost.rom, ghost.vram) in found) == (case in ('stale', 'table_source'))
+
+
+def test_complete_duplicate_function_is_not_a_stale_fragment():
+    from collections import defaultdict
+
+    from decompnet.rom.automatic_boundaries import stale_code_copies
+
+    wrapper = [0x3c058005, 0x8ca52458, 0x27bdffe8, 0xafbf0010, 0x0c001d7f,
+               0, 0x8fbf0010, 0x03e00008, 0x27bd0018]
+    image, functions, segments = fixture(wrapper + wrapper + BODY, cuts=(0, 36, 72, 104))
+    references = defaultdict(set)
+    for target in (functions[0].vram, functions[2].vram):
+        references[target].add((len(image), 'code'))
+        image += (0x0c000000 | (target >> 2 & 0x3ffffff)).to_bytes(4, 'big')
+    calls = {functions[0].vram, functions[2].vram}
+    found = stale_code_copies(functions, image, 'big', consoles.get('n64'), segments,
+                              lambda fn: (0, ''), set(), references, calls, [])
+    assert (functions[1].rom, functions[1].vram) not in found
 
 
 def test_stale_copy_requires_identical_instructions():
@@ -2303,3 +2437,344 @@ def test_coprocessor_overlay_fragment_keeps_possible_cpu_entries(case, monkeypat
         assert data[0].rom == 16 and data[0].size == 8 and data[0].boundary_proven
     else:
         assert not removed and result == functions
+
+@pytest.mark.parametrize('protection', ['none', 'named', 'pointer'])
+def test_paired_metadata_fragment_is_data_unless_its_entry_is_protected(protection):
+    name = b'.123fake'
+    record = (b'\x96\x66\x00\x00\x00\x20' + bytes(5) + bytes([len(name)]) + name
+              + b'\x04.eos' + bytes(4) + b'\x96\x0d\x00\x09\x00\x04' + bytes(5)
+              + bytes([len(name)]) + name + b'\x03end')
+    image, functions, segments = fixture([0x24020001, 0x03e00008, 0, 0x96660000], cuts=(0,12,16))
+    image = image[:12] + record
+    if protection == 'pointer':
+        image += (BASE+12).to_bytes(4, 'big')
+    data = []
+    symbols = [f'entry = 0x{BASE+12:08X}; // type:func'] if protection == 'named' else []
+    result = repair(functions, data, image, consoles.get('n64'), segments, symbols=symbols)
+    assert any(fn.rom == 12 for fn in result) == (protection != 'none')
+    assert any(item.rom == 12 and item.boundary_proven for item in data) == (protection == 'none')
+
+
+def _boot_string_fixture():
+    text = b'Example Studio, Incorporated' + b' '*4
+    assert len(text) == 32
+    call = 0x0c000000 | (((BASE+64) >> 2) & 0x3ffffff)
+    words = [0x3c1d803f, 0x37bdfff0, call, 0, 0x0001008d, 0]
+    words += [int.from_bytes(text[i:i+4], 'big') for i in range(0, len(text), 4)]
+    words += [0, 0] + BODY
+    image, functions, segments = fixture(words, cuts=(0, 20, 48, 56, 64, len(words)*4))
+    data = [DataSymbol('boot_text', BASE+20, 20, 28, 'data')]
+    return image, [functions[0], functions[2], functions[4]], segments, data
+
+
+def test_boot_data_string_suffix_is_recovered_without_changing_bytes():
+    image, functions, segments, data = _boot_string_fixture()
+    original = image[:]
+    result = repair(functions, data, image, consoles.get('n64'), segments)
+    assert all(fn.rom != 48 for fn in result)
+    assert any(row.rom == 48 and row.size == 8 and row.boundary_proven for row in data)
+    assert image == original
+
+
+@pytest.mark.parametrize('case', ['explicit', 'incoming', 'different_call', 'missing_data', 'broken_text',
+                                  'nonzero_gap', 'overlapping_bank', 'alias'])
+def test_boot_string_suffix_preserves_independent_or_ambiguous_entries(case):
+    from decompnet.rom.automatic_boundaries import boot_string_suffix
+
+    image, functions, segments, data = _boot_string_fixture()
+    fn, following = functions[1:]
+    entered = set()
+    if case == 'explicit':
+        entered.add(fn.vram)
+    elif case == 'incoming':
+        entered.add(fn.vram+4)
+    elif case == 'different_call':
+        image = image[:8]+(0x0c000000 | (((BASE+80) >> 2) & 0x3ffffff)).to_bytes(4, 'big')+image[12:]
+    elif case == 'missing_data':
+        data = []
+    elif case == 'broken_text':
+        image = image[:32]+b'\x00'+image[33:]
+    elif case == 'nonzero_gap':
+        image = image[:56]+b'\x01'+image[57:]
+    elif case == 'overlapping_bank':
+        segments.append(Segment('other', 0x100, 0x140, BASE+48))
+    elif case == 'alias':
+        fn.entry_aliases[fn.vram+4] = 'another_entry'
+    assert not boot_string_suffix(fn, following, image, 'big', segments, data, entered)
+
+
+@pytest.mark.parametrize('big', [True, False])
+def test_called_scheduled_prefix_joins_unentered_frame_but_preserves_an_entry(big):
+    caller = [0x27bdffe8, 0xafbf0014, 0x0c000000 | ((BASE+32) >> 2 & 0x3ffffff), 0,
+              0x8fbf0014, 0x03e00008, 0x27bd0018, 0]
+    lead = [0x3c048001, 0x84842000, 0x3c022aaa, 0x3442aaab, 0x24840003, 0x00820018]
+    body = [0x27bdffe8, 0xafbf0010, 0x00041043, 0x00002810, 0x8fbf0010, 0x03e00008, 0x27bd0018]
+    image, functions, segments = fixture(caller+lead+body, cuts=(0, 32, 56, 84),
+                                         order='big' if big else 'little')
+    console = consoles.get('n64' if big else 'ps')
+    result = repair(functions, [], image, console, segments, log=lambda *_: None)
+    by_start = {fn.vram: fn for fn in result}
+    assert by_start[BASE+32].size == (len(lead)+len(body))*4
+    assert BASE+56 not in by_start
+    result = repair(functions, [], image, console, segments,
+                    symbols=[f'entry = 0x{BASE+56:08X}; // type:func'], log=lambda *_: None)
+    assert {BASE+32, BASE+56} <= {fn.vram for fn in result}
+
+
+@pytest.mark.parametrize('independent', [False, True])
+def test_called_single_word_prefix_before_a_delayed_frame(independent):
+    caller = [0x27bdffe8, 0xafbf0014, 0x0c000000 | ((BASE+32) >> 2 & 0x3ffffff), 0,
+              0x8fbf0014, 0x03e00008, 0x27bd0018, 0]
+    if independent:
+        caller[3] = 0x0c000000 | ((BASE+36) >> 2 & 0x3ffffff)
+    lead = [0x3c038004]
+    body = [0x8c625fa8, 0x27bdffd8, 0xafbf0024, 0x8fbf0024, 0x03e00008, 0x27bd0028]
+    image, functions, segments = fixture(caller+lead+body, cuts=(0, 32, 36, 60))
+    result = repair(functions, [], image, consoles.get('n64'), segments, log=lambda *_: None)
+    by_start = {fn.vram: fn for fn in result}
+    if independent:
+        assert BASE+36 in by_start
+    else:
+        assert by_start[BASE+32].size == (len(lead)+len(body))*4
+        assert BASE+36 not in by_start
+
+
+@pytest.mark.parametrize('case', ['padding', 'named_padding', 'entered_tail'])
+def test_called_delayed_frame_ignores_only_unentered_return_padding(case):
+    caller = [0x27bdffe8, 0xafbf0014, 0x0c000000 | ((BASE+32) >> 2 & 0x3ffffff), 0,
+              0x8fbf0014, 0x03e00008, 0x27bd0018]
+    filler = [0x18800004]  # A branch-shaped alignment word after the completed return.
+    lead = [0x3c038004]
+    body = [0x8c625fa8, 0x27bdffd8, 0xafbf0024, 0x8fbf0024, 0x03e00008, 0x27bd0028]
+    if case == 'entered_tail':
+        caller[1] = 0x0c000000 | ((BASE+36) >> 2 & 0x3ffffff)
+    image, functions, segments = fixture(caller+filler+lead+body, cuts=(0, 32, 36, 60))
+    symbols = [f'entry = 0x{BASE+28:08X}; // type:func'] if case == 'named_padding' else []
+    result = repair(functions, [], image, consoles.get('n64'), segments, symbols=symbols, log=lambda *_: None)
+    by_start = {fn.vram: fn for fn in result}
+    if case == 'padding':
+        assert by_start[BASE+32].size == 28
+        assert BASE+36 not in by_start
+    else:
+        assert BASE+36 in by_start
+
+
+def test_called_scheduled_prefix_in_one_overlapping_bank_remains_scoped():
+    caller = [0x27bdffe8, 0xafbf0014, 0x0c000000 | ((BASE+32) >> 2 & 0x3ffffff), 0,
+              0x8fbf0014, 0x03e00008, 0x27bd0018, 0]
+    lead = [0x3c048001, 0x84842000, 0x3c022aaa, 0x3442aaab, 0x24840003, 0x00820018]
+    body = [0x27bdffe8, 0xafbf0010, 0x00041043, 0x00002810, 0x8fbf0010, 0x03e00008, 0x27bd0018]
+    image, functions, segments = fixture(caller+lead+body, cuts=(0, 32, 56, 84))
+    length = len(image)
+    image += bytes(length)
+    segments.append(Segment('other_bank', length, 2*length, BASE))
+    result = repair(functions, [], image, consoles.get('n64'), segments, log=lambda *_: None)
+    by_start = {fn.vram: fn for fn in result}
+    assert by_start[BASE+32].size == (len(lead)+len(body))*4
+    assert BASE+56 not in by_start
+
+
+def test_scheduled_prefix_needs_an_external_same_bank_call():
+    caller = [0x27bdffe8, 0xafbf0014, 0, 0, 0x8fbf0014, 0x03e00008, 0x27bd0018, 0]
+    lead = [0x3c048001, 0x84842000, 0x3c022aaa, 0x3442aaab, 0x24840003, 0x00820018]
+    body = [0x27bdffe8, 0xafbf0010, 0x0c000000 | ((BASE+32) >> 2 & 0x3ffffff), 0,
+            0x8fbf0010, 0x03e00008, 0x27bd0018]
+    image, functions, segments = fixture(caller+lead+body, cuts=(0, 32, 56, 84))
+    result = repair(functions, [], image, consoles.get('n64'), segments, log=lambda *_: None)
+    assert {BASE+32, BASE+56} <= {fn.vram for fn in result}
+
+
+def test_other_bank_call_does_not_justify_scheduled_prefix_join():
+    caller = [0x27bdffe8, 0xafbf0014, 0, 0, 0x8fbf0014, 0x03e00008, 0x27bd0018, 0]
+    lead = [0x3c048001, 0x84842000, 0x3c022aaa, 0x3442aaab, 0x24840003, 0x00820018]
+    body = [0x27bdffe8, 0xafbf0010, 0x00041043, 0x00002810, 0x8fbf0010, 0x03e00008, 0x27bd0018]
+    image, functions, segments = fixture(caller+lead+body, cuts=(0, 32, 56, 84))
+    other_caller = list(caller)
+    other_caller[2] = 0x0c000000 | ((BASE+32) >> 2 & 0x3ffffff)
+    other_image, other_functions, _ = fixture(other_caller, cuts=(0, 32))
+    offset = len(image)
+    other = other_functions[0]
+    other = replace(other, rom=offset, segment='other_bank',
+                    lines=[replace(line, rom=line.rom+offset) for line in other.lines])
+    image += other_image
+    segments.append(Segment('other_bank', offset, len(image), BASE))
+    result = repair(functions+[other], [], image, consoles.get('n64'), segments, log=lambda *_: None)
+    own = {fn.vram for fn in result if fn.rom < offset}
+    assert {BASE+32, BASE+56} <= own
+
+
+def test_called_scheduled_prefix_keeps_a_separately_called_frame():
+    caller = [0x27bdffe8, 0xafbf0014, 0x0c000000 | ((BASE+40) >> 2 & 0x3ffffff), 0,
+              0x0c000000 | ((BASE+64) >> 2 & 0x3ffffff), 0,
+              0x8fbf0014, 0x03e00008, 0x27bd0018, 0]
+    lead = [0x3c048001, 0x84842000, 0x3c022aaa, 0x3442aaab, 0x24840003, 0x00820018]
+    body = [0x27bdffe8, 0xafbf0010, 0x00041043, 0x00002810, 0x8fbf0010, 0x03e00008, 0x27bd0018]
+    image, functions, segments = fixture(caller+lead+body, cuts=(0, 40, 64, 92))
+    result = repair(functions, [], image, consoles.get('n64'), segments, log=lambda *_: None)
+    assert {BASE+40, BASE+64} <= {fn.vram for fn in result}
+
+
+def test_other_occupants_branch_does_not_create_an_entry_in_this_bank():
+    caller = [0x27bdffe8, 0xafbf0014, 0x0c000000 | ((BASE+32) >> 2 & 0x3ffffff), 0,
+              0x8fbf0014, 0x03e00008, 0x27bd0018, 0]
+    lead = [0x3c048001, 0x84842000, 0x3c022aaa, 0x3442aaab, 0x24840003, 0x00820018]
+    body = [0x27bdffe8, 0xafbf0010, 0x00041043, 0x00002810, 0x8fbf0010, 0x03e00008, 0x27bd0018]
+    image, functions, segments = fixture(caller+lead+body, cuts=(0, 32, 56, 84))
+    other_caller = list(caller)
+    other_caller[2] = 0x1000000b  # This bank branches to its own BASE+56.
+    other_image, other_functions, _ = fixture(other_caller, cuts=(0, 32))
+    offset = len(image)
+    other = replace(other_functions[0], rom=offset, segment='other_bank',
+                    lines=[replace(line, rom=line.rom+offset) for line in other_functions[0].lines])
+    image += other_image+bytes(52)
+    segments[0].exclusive_ram_id = 'overlays'
+    segments.append(Segment('other_bank', offset, len(image), BASE, 'overlays'))
+    result = repair(functions+[other], [], image, consoles.get('n64'), segments, log=lambda *_: None)
+    own = [fn for fn in result if fn.rom < offset]
+    assert next(fn for fn in own if fn.vram == BASE+32).size == (len(lead)+len(body))*4
+    assert BASE+56 not in {fn.vram for fn in own}
+
+
+def test_scheduled_prefix_accepts_caller_in_another_piece_of_the_same_bank():
+    caller = [0x27bdffe8, 0xafbf0014, 0x0c000000 | ((BASE+32) >> 2 & 0x3ffffff), 0,
+              0x8fbf0014, 0x03e00008, 0x27bd0018, 0]
+    lead = [0x3c048001, 0x84842000, 0x3c022aaa, 0x3442aaab, 0x24840003, 0x00820018]
+    body = [0x27bdffe8, 0xafbf0010, 0x00041043, 0x00002810, 0x8fbf0010, 0x03e00008, 0x27bd0018]
+    image, functions, _ = fixture(caller+lead+body, cuts=(0, 32, 56, 84))
+    segments = [Segment('caller', 0, 32, BASE, 'overlays'),
+                Segment('body', 32, 84, BASE+32, 'overlays')]
+    result = repair(functions, [], image, consoles.get('n64'), segments, log=lambda *_: None)
+    assert next(fn for fn in result if fn.vram == BASE+32).size == (len(lead)+len(body))*4
+    assert BASE+56 not in {fn.vram for fn in result}
+
+
+@pytest.mark.parametrize('case', ['unentered_1word', 'unentered_4words', 'unentered_leaf', 'entered_prefix', 'uncalled_frame'])
+def test_unentered_prefix_before_called_framed_function_is_trimmed(case):
+    leaf = [0x8c820000, 0x24420001, 0xac820000, 0x03e00008, 0]
+    body = leaf if case == 'unentered_leaf' else BODY
+    prefix = [0x3c05801c] if case == 'unentered_1word' else [0xc88d1c00, 0xc9ec1800, 0xc8eb1800, 0xc96c1c00]
+    pre_ret = [0x24020001, 0x24030002, 0x03e00008, 0] if case == 'unentered_leaf' else []
+    base_off = len(pre_ret) * 4
+    entry_off = base_off + len(prefix) * 4
+    call_target = BASE + base_off if case == 'entered_prefix' else BASE + entry_off
+    call_word = 0 if case == 'uncalled_frame' else (0x0c000000 | ((call_target >> 2) & 0x3ffffff))
+    caller = [call_word, 0, 0x03e00008, 0]
+    words = pre_ret + prefix + body + caller
+    body_end = (len(pre_ret) + len(prefix) + len(body)) * 4
+    cuts = (0, base_off, body_end, len(words) * 4) if pre_ret else (0, body_end, len(words) * 4)
+    image, functions, segments = fixture(words, cuts=cuts)
+    data = []
+    result = repair(functions, data, image, consoles.get('n64'), segments, log=lambda *_: None)
+    idx = 1 if pre_ret else 0
+    if case in ('unentered_1word', 'unentered_4words', 'unentered_leaf'):
+        assert (result[idx].rom, result[idx].size) == (entry_off, len(body) * 4)
+        assert [(d.rom, d.size) for d in data] == [(base_off, len(prefix) * 4)]
+    else:
+        assert (result[idx].rom, result[idx].size) == (base_off, body_end - base_off)
+        assert not data
+
+
+@pytest.mark.parametrize('case', ['valid', 'branch_called', 'tail_called', 'bad_frame', 'pointer', 'overlap'])
+def test_unentered_branch_delay_word_does_not_split_a_called_frame(case):
+    # The post-return branch borrows the first word of a separately called frame.
+    entry = BASE + 12
+    branch = 0x18e00002
+    call_entry = 0x0c000000 | ((entry >> 2) & 0x3ffffff)
+    extra_target = BASE + (8 if case == 'branch_called' else 16 if case == 'tail_called' else 12)
+    call_extra = 0x0c000000 | ((extra_target >> 2) & 0x3ffffff)
+    words = [0x03e00008, 0, branch, 0x27bdffe8, 0xafbf0014, 0x24020001,
+             0x8fbf0014, 0x03e00008, 0x27bd0010 if case == 'bad_frame' else 0x27bd0018,
+             call_entry, 0, call_extra, 0, 0x03e00008, 0]
+    if case == 'pointer':
+        words += [BASE + 8]
+    image, functions, segments = fixture(words, cuts=(0, 8, 12, 16, 36, 60))
+    # Splat emits the branch's delay word in both the ghost and the real entry.
+    functions[1].lines.append(functions[2].lines[0])
+    if case == 'overlap':
+        segments.append(Segment('overlap', 0, len(image), BASE))
+    from collections import defaultdict
+
+    from decompnet.arch.mips_references import references as raw_references
+    from decompnet.rom.automatic_boundaries import _unentered_branch_before_called_entry
+
+    refs = defaultdict(set)
+    for target, source, _ in raw_references(image, 0, len(image), BASE):
+        refs[target].add((source, 'code'))
+    data = []
+    result, changed = _unentered_branch_before_called_entry(
+        functions, data, image, consoles.get('n64'), segments, lambda _: (0, ''), set(),
+        {BASE + 8} if case == 'pointer' else set(), refs, {entry, extra_target})
+    called = next(fn for fn in result if fn.rom == 12)
+    if case == 'valid':
+        assert called.size == 24 and changed == {8}
+        assert not any(fn.rom in (8, 16) for fn in result)
+        assert any(item.rom == 8 and item.size == 4 and item.kind == 'data' for item in data)
+    else:
+        assert called.size == 4 and not changed
+
+
+@pytest.mark.parametrize('case', ['valid', 'entry_called', 'pointer', 'bad_frame', 'previous_falls_through', 'overlap'])
+def test_unentered_lui_after_return_stays_data_before_called_frame(case):
+    from collections import defaultdict
+
+    from decompnet.arch.mips_references import references as raw_references
+    from decompnet.rom.automatic_boundaries import _unentered_lui_before_called_frame
+
+    target = BASE + (8 if case == 'entry_called' else 12)
+    call = 0x0c000000 | ((target >> 2) & 0x3ffffff)
+    words = [0x24020001 if case == 'previous_falls_through' else 0x03e00008, 0,
+             0x3c038013, 0x27bdffe8, 0xafbf0014, 0x24020001,
+             0x8fbf0014, 0x03e00008, 0x27bd0010 if case == 'bad_frame' else 0x27bd0018,
+             call, 0, 0x03e00008, 0]
+    image, functions, segments = fixture(words, cuts=(0, 8, 12, 36, 52))
+    if case == 'overlap':
+        segments.append(Segment('overlap', 0, len(image), BASE))
+    refs = defaultdict(set)
+    for destination, source, _ in raw_references(image, 0, len(image), BASE):
+        refs[destination].add((source, 'code'))
+    data = []
+    result, removed = _unentered_lui_before_called_frame(
+        functions, data, image, consoles.get('n64'), segments, lambda _: (0, ''), set(),
+        {BASE + 8} if case == 'pointer' else set(), refs, {BASE + 12, target})
+    if case == 'valid':
+        assert removed == {8} and not any(fn.rom == 8 for fn in result)
+        assert any(item.rom == 8 and item.size == 4 and item.kind == 'data' for item in data)
+        assert any(fn.rom == 12 and fn.size == 24 for fn in result)
+    else:
+        assert not removed
+
+
+@pytest.mark.parametrize('case', ['padding', 'gap_call', 'gap_pointer', 'head_pointer', 'nonzero',
+                                  'unclosed', 'data', 'overlay', 'not_called', 'unparsed_call', 'unparsed_address'])
+def test_two_unentered_zero_words_at_the_start_of_a_code_mapping(case):
+    target = BASE+16
+    call = 0x0c000000 | ((target >> 2) & 0x03ffffff)
+    leaf = [0xafa50004, 0xafa60008, 0xafa7000c, 0x240a0001, 0xa48a0030,
+            0xa4850032, 0xa4860034, 0xa4870036, 0x87ab0012, 0x03e00008, 0xa48b0038]
+    if case == 'unclosed':
+        leaf[-2] = 0x24020001
+    words = [call if case != 'not_called' else 0x24020001, 0, 0, 0, *leaf]
+    if case == 'gap_call':
+        words[1] = 0x0c000000 | (((BASE+12) >> 2) & 0x03ffffff)
+    if case == 'nonzero':
+        words[3] = 0x24020001
+    if case == 'gap_pointer':
+        words.extend([BASE+12])
+    if case == 'head_pointer':
+        words.extend([BASE+8])
+    if case == 'unparsed_call':
+        words.extend([0x0c000000 | (((BASE+12) >> 2) & 0x03ffffff), 0])
+    if case == 'unparsed_address':
+        words.extend([0x3c088000, 0x3508100c])
+    image, parts, _ = fixture(words, cuts=(0, 8, 12, 16, 16+len(leaf)*4))
+    functions = [replace(parts[0], segment='caller'), parts[1], parts[3]]
+    segments = [Segment('caller', 0, 8, BASE), Segment('code', 8, 16+len(leaf)*4, BASE+8)]
+    if case == 'overlay':
+        segments.append(Segment('overlay', 8, 16+len(leaf)*4, BASE+8))
+    if case in ('unparsed_call', 'unparsed_address'):
+        start = 16+len(leaf)*4
+        segments.append(Segment('unparsed', start, start+8, BASE+start))
+    data = [DataSymbol('gap', BASE+12, 12, 4, 'data')] if case == 'data' else []
+    result = repair(functions, data, image, consoles.get('n64'), segments, log=lambda _: None)
+    assert (BASE+8 in {fn.vram for fn in result}) is (case != 'padding')
+    assert BASE+16 in {fn.vram for fn in result}

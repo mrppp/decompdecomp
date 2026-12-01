@@ -16,20 +16,21 @@ def test_observation_requires_original_and_uses_isolated_snapshots(tmp_path, mon
 
     def run(path, vis, *, dumps, timeout, **kwargs):
         calls.append((path, vis, timeout))
-        for dump in dumps.values():
-            dump.write_bytes(b'ram')
+        for vi, dump in dumps.items():
+            dump.write_bytes(b'brief screen' if vi == 1500 else b'ram')
         return SimpleNamespace(timed_out=False)
 
     monkeypatch.setattr(runtime_textures.emulator, 'run', run)
-    monkeypatch.setattr(detector, 'regions', lambda image, snapshots: [dict(offset=1, size=1, layout='test')])
+    monkeypatch.setattr(detector, 'regions', lambda image, snapshots: [dict(offset=1, size=1, layout='test')]
+                        + ([dict(offset=2, size=1, layout='test')] if b'brief screen' in snapshots else []))
     status = {}
     assert runtime_textures.observe(b'analysis', rom, '0' * 40, status=status) == []
     assert status['state'] == 'failed'
     assert not calls
-    assert runtime_textures.observe(b'analysis', rom, sha1(rom.read_bytes()).hexdigest(), status=status) == [dict(offset=1, size=1, layout='test')]
+    assert runtime_textures.observe(b'analysis', rom, sha1(rom.read_bytes()).hexdigest(), status=status) == [dict(offset=1, size=1, layout='test'), dict(offset=2, size=1, layout='test')]
     assert status['state'] == 'complete'
     assert calls == [(rom, runtime_textures.VIS[-1], 120)] * 2
-    assert runtime_textures.observe(b'analysis', rom, ['0' * 40, sha1(rom.read_bytes()).hexdigest()]) == [dict(offset=1, size=1, layout='test')]
+    assert runtime_textures.observe(b'analysis', rom, ['0' * 40, sha1(rom.read_bytes()).hexdigest()]) == [dict(offset=1, size=1, layout='test'), dict(offset=2, size=1, layout='test')]
 
 
 def test_requested_scene_adds_later_textures_and_merges_loaded_meshes(tmp_path, monkeypatch):
@@ -40,11 +41,13 @@ def test_requested_scene_adds_later_textures_and_merges_loaded_meshes(tmp_path, 
         runtime_lz30_models,
         runtime_lz30_textures,
         runtime_packed_graphics,
+        runtime_paired_ci8_view,
         runtime_ptr_audio,
         runtime_repeated_models,
         runtime_ring12_indexed,
         runtime_ring12_local_models,
         runtime_rle_sprites,
+        runtime_rnc_music,
         runtime_rnc_tiled,
     )
 
@@ -54,7 +57,8 @@ def test_requested_scene_adds_later_textures_and_merges_loaded_meshes(tmp_path, 
     monkeypatch.setattr(runtime_textures.emulator,'installed',lambda:tmp_path)
     def run(path,vis,*,dumps,timeout,**kwargs):
         calls.append((vis,kwargs.get('inputs',''),kwargs.get('controller_pak',False)))
-        for dump in dumps.values():dump.write_bytes(b'later' if vis==12000 else b'opening')
+        for at, dump in dumps.items():
+            dump.write_bytes(b'final' if vis == 12000 and at == 12000 else b'later' if vis == 12000 else b'opening')
         return SimpleNamespace(timed_out=False)
     monkeypatch.setattr(runtime_textures.emulator,'run',run)
     monkeypatch.setattr(detector,'regions',lambda image,snapshots:[dict(offset=2 if b'later' in snapshots else 1,size=1,layout='test')])
@@ -75,18 +79,24 @@ def test_requested_scene_adds_later_textures_and_merges_loaded_meshes(tmp_path, 
         name = 'later' if b'later' in snapshots else 'opening'
         return [dict(offset=7,layout='runtime-packed-model',meshes=[dict(commands=name,base=0,vertices=4,triangles=2)])]
     monkeypatch.setattr(runtime_packed_graphics,'regions',packed)
+    observed = []
+    monkeypatch.setattr(runtime_paired_ci8_view, 'regions', lambda image, snapshots, assets, **kwargs: observed.append(snapshots) or [])
     monkeypatch.setattr(runtime_audio,'regions',lambda *args:[])
     monkeypatch.setattr(runtime_ptr_audio,'regions',lambda *args:[])
+    monkeypatch.setattr(runtime_rnc_music, 'regions', lambda image, snapshots, **kwargs:
+                        [dict(offset=17, size=1, kind='music sequence', layout='runtime-rnc-indexed-music')]
+                        if b'later' in snapshots else [])
     monkeypatch.setattr(runtime_rle_sprites,'tables',lambda *args:iter(()))
     monkeypatch.setattr(runtime_burp_models,'archives',lambda *args:iter(()))
     monkeypatch.setattr(indexed_bitstream_images,'directories',lambda *args:[])
     result = runtime_textures.observe(rom.read_bytes(),rom,sha1(rom.read_bytes()).hexdigest(),
         context={'runtime_scene':dict(vis=12000,inputs='600:START,608:',controller_pak=True)})
-    assert {a['offset'] for a in result} == {1,2,7,9,10,13,14,15,16}
+    assert {a['offset'] for a in result} == {1,2,7,9,10,13,14,15,16,17}
     assert {a['polygon_offset'] for a in result if a['offset'] == 10} == {11, 12}
     model = next(a for a in result if a['offset']==7)
     assert {m['commands'] for m in model['meshes']} == {'opening','later'}
     assert calls[-1] == (12000,'600:START,608:',True)
+    assert observed[0] == [b'final', b'later', b'opening']
 
 
 def test_requested_scene_timeout_is_reported_instead_of_publishing_an_incomplete_scan(tmp_path, monkeypatch):
@@ -201,6 +211,53 @@ def test_observation_retries_timeout_only_before_any_video(tmp_path, monkeypatch
     assert expanded and result.vis == 100 and calls == [False, True]
 
 
+def test_crashed_passive_observation_retries_without_stale_dumps(tmp_path, monkeypatch):
+    emulator = runtime_textures.emulator
+    dump, frame, vi_frame = tmp_path/'ram', tmp_path/'frame', tmp_path/'vi-frame'
+    calls = []
+    def run(rom, vis, **kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            for path in (dump, frame, vi_frame, Path(str(frame)+'.task'), Path(str(vi_frame)+'.task')):
+                path.write_bytes(b'stale')
+            raise emulator.EmulatorCrashError('signal')
+        assert all(not path.exists() for path in (dump, frame, vi_frame, Path(str(frame)+'.task'), Path(str(vi_frame)+'.task')))
+        assert kwargs['breaks'] == (0xffffffff,)
+        dump.write_bytes(b'fresh')
+        return emulator.Run(vis=vis, dumps={vis: dump})
+    monkeypatch.setattr(emulator, 'run', run)
+    result = emulator.run_observation(tmp_path/'game', 100, dumps={100:dump}, frame_dumps={1:frame},
+                                      vi_frame_dumps={50:vi_frame}, log=lambda _:None)
+    assert result.dumps[100].read_bytes() == b'fresh' and len(calls) == 2
+
+
+@pytest.mark.parametrize('option', [{'breaks': [0x80001000]}, {'watches': [(0x1000, 4)]},
+                                     {'saves': 'saved'}, {'record': ('records', 1)},
+                                     {'on_call': lambda *_: None}])
+def test_crashed_stateful_or_already_interpreted_run_is_not_retried(tmp_path, monkeypatch, option):
+    emulator = runtime_textures.emulator
+    calls = []
+    def run(*args, **kwargs):
+        calls.append(kwargs)
+        raise emulator.EmulatorCrashError('signal')
+    monkeypatch.setattr(emulator, 'run', run)
+    with pytest.raises(emulator.EmulatorCrashError):
+        emulator.run_observation(tmp_path/'game', 100, log=lambda _:None, **option)
+    assert len(calls) == 1
+
+
+def test_passive_observation_does_not_retry_a_normal_emulator_error(tmp_path, monkeypatch):
+    emulator = runtime_textures.emulator
+    calls = []
+    def run(*args, **kwargs):
+        calls.append(kwargs)
+        raise emulator.EmulatorError('unavailable')
+    monkeypatch.setattr(emulator, 'run', run)
+    with pytest.raises(emulator.EmulatorError, match='unavailable'):
+        emulator.run_observation(tmp_path/'game', 100, log=lambda _:None)
+    assert len(calls) == 1
+
+
 def test_observation_tries_menu_input_if_no_texture_is_visible(tmp_path, monkeypatch):
     rom = tmp_path / 'game.z64'
     rom.write_bytes(bytes.fromhex('80371240') + b'original')
@@ -262,7 +319,7 @@ def test_archive_mesh_batches_merge_between_runtime_captures(tmp_path, monkeypat
         first = dict(name='Mesh 1', vertex_offset=32, commands='a', vertices=4, triangles=3)
         second = dict(name='Mesh 2', vertex_offset=96, commands='b', vertices=5, triangles=4)
         meshes = [first, second] if b'game' in snapshots else [first]
-        return [dict(offset=100, layout=layout, meshes=meshes,
+        return [dict(offset=100, size=16, digest='same', layout=layout, meshes=meshes,
                      vertices=sum(m['vertices'] for m in meshes), triangles=sum(m['triangles'] for m in meshes))]
 
     monkeypatch.setattr(runtime_textures.emulator, 'run', run)
@@ -462,7 +519,10 @@ def test_runtime_bank_replaces_unresolved_static_controls(monkeypatch):
     observed = dict(kind='audio', audio_kind='sample bank', bank_offset=100, table_offset=200, offset=100)
     other_sample = dict(kind='audio', audio_kind='sample bank', offset=201, table_offset=200)
     monkeypatch.setattr(n64, 'regions', lambda *args, **kwargs: [unresolved, unrelated, other_sample])
-    monkeypatch.setattr(runtime_textures, 'observe', lambda *args, **kwargs: [observed])
+    def observe(*args, **kwargs):
+        assert kwargs['context']['paired_assets'] == [unresolved, unrelated, other_sample]
+        return [observed]
+    monkeypatch.setattr(runtime_textures, 'observe', observe)
     result = Nintendo64().asset_regions(b'image', context={'runtime_rom': 'game'})
     assert result == [unrelated, other_sample, observed]
 
@@ -805,8 +865,10 @@ def test_generated_model_observation_keeps_distinct_captured_meshes(tmp_path, mo
     assert (bank['vertices'], bank['triangles']) == (6, 2)
 
 
-@pytest.mark.parametrize('layout', ['runtime-rnc-chunk-model', 'runtime-rnc-f3dlx-model'])
-def test_rnc_meshes_merge_between_runtime_captures(tmp_path, monkeypatch, layout):
+@pytest.mark.parametrize('layout', ['runtime-rnc-chunk-model', 'runtime-rnc-f3dlx-model',
+                                    'runtime-refpack-model', 'runtime-refpack-position-model',
+                                    'runtime-f3dlx-packed-frames'])
+def test_runtime_meshes_merge_between_captures(tmp_path, monkeypatch, layout):
     from decompassets.n64 import runtime_packed_graphics
 
     rom = tmp_path / 'game.z64'
@@ -821,8 +883,11 @@ def test_rnc_meshes_merge_between_runtime_captures(tmp_path, monkeypatch, layout
     def packed(image, snapshots, *, progress):
         first = dict(name='Mesh 1', data='a', faces=[[0, 1, 2]], vertices=4, triangles=3)
         second = dict(name='Mesh 2', data='b', faces=[[0, 1, 2]], vertices=5, triangles=4)
+        if layout == 'runtime-f3dlx-packed-frames':
+            first.update(frames=[10, 20], source_header=30, source_size=40, source_digest='same')
+            second.update(frames=[10, 20], source_header=30, source_size=40, source_digest='same')
         meshes = [first, second] if b'game' in snapshots else [first]
-        return [dict(offset=100, layout=layout, meshes=meshes,
+        return [dict(offset=100, size=16, digest='same', layout=layout, meshes=meshes,
                      vertices=sum(m['vertices'] for m in meshes), triangles=sum(m['triangles'] for m in meshes))]
 
     monkeypatch.setattr(runtime_textures.emulator, 'run', run)
@@ -832,3 +897,283 @@ def test_rnc_meshes_merge_between_runtime_captures(tmp_path, monkeypatch, layout
     model = next(asset for asset in assets if asset['layout'] == layout)
     assert [mesh['data'] for mesh in model['meshes']] == ['a', 'b']
     assert (model['vertices'], model['triangles']) == (9, 7)
+
+
+@pytest.mark.parametrize('layout', ['runtime-rnc-f3dlx-view', 'runtime-rnc-f3dlx-model'])
+def test_transformed_rnc_meshes_keep_distinct_matrices_across_captures(tmp_path, monkeypatch, layout):
+    from decompassets.n64 import runtime_packed_graphics
+
+    rom = tmp_path / 'game.z64'
+    rom.write_bytes(bytes.fromhex('80371240') + b'original')
+    monkeypatch.setattr(runtime_textures.emulator, 'installed', lambda: tmp_path)
+
+    def run(path, vis, *, dumps, **kwargs):
+        for dump in dumps.values():
+            dump.write_bytes(b'game' if kwargs.get('inputs') else b'title')
+        return runtime_textures.emulator.Run(vis=vis)
+
+    def packed(image, snapshots, *, progress):
+        first = dict(name='Mesh 1', data='a', matrices=[[1, 0]], faces=[[0, 1, 2]], vertices=3, triangles=1)
+        second = dict(name='Mesh 2', data='a', matrices=[[1, 1]], faces=[[0, 1, 2]], vertices=3, triangles=1)
+        meshes = [first, second] if b'game' in snapshots else [first]
+        return [dict(offset=100, size=16, digest='same', layout=layout, meshes=meshes,
+                     vertices=3*len(meshes), triangles=len(meshes))]
+
+    monkeypatch.setattr(runtime_textures.emulator, 'run', run)
+    monkeypatch.setattr(detector, 'regions', lambda image, snapshots: [dict(offset=1, size=1, layout='texture')])
+    monkeypatch.setattr(runtime_packed_graphics, 'regions', packed)
+    assets = runtime_textures.observe(b'image', rom, sha1(rom.read_bytes()).hexdigest())
+    model = next(asset for asset in assets if asset['layout'] == layout)
+    assert [mesh['matrices'] for mesh in model['meshes']] == [[[1, 0]], [[1, 1]]]
+
+
+def test_local_and_view_rnc_models_merge_when_seen_in_different_captures(tmp_path, monkeypatch):
+    from decompassets.n64 import runtime_packed_graphics
+
+    rom = tmp_path / 'game.z64'
+    rom.write_bytes(bytes.fromhex('80371240') + b'original')
+    monkeypatch.setattr(runtime_textures.emulator, 'installed', lambda: tmp_path)
+
+    def run(path, vis, *, dumps, **kwargs):
+        for dump in dumps.values():
+            dump.write_bytes(b'game' if kwargs.get('inputs') else b'title')
+        return runtime_textures.emulator.Run(vis=vis)
+
+    def packed(image, snapshots, *, progress):
+        if b'game' in snapshots:
+            mesh = dict(name='View', data='view', matrices=[[1, 0]], faces=[[0, 1, 2]], vertices=3, triangles=1)
+            layout = 'runtime-rnc-f3dlx-view'
+        else:
+            mesh = dict(name='Local', data='local', faces=[[0, 1, 2]], vertices=3, triangles=1)
+            layout = 'runtime-rnc-f3dlx-model'
+        return [dict(offset=100, size=16, digest='same', layout=layout, meshes=[mesh], vertices=3, triangles=1)]
+
+    monkeypatch.setattr(runtime_textures.emulator, 'run', run)
+    monkeypatch.setattr(detector, 'regions', lambda image, snapshots: [dict(offset=1, size=1, layout='texture')])
+    monkeypatch.setattr(runtime_packed_graphics, 'regions', packed)
+    assets = runtime_textures.observe(b'image', rom, sha1(rom.read_bytes()).hexdigest())
+    relevant = [a for a in assets if a.get('layout') in ('runtime-rnc-f3dlx-model', 'runtime-rnc-f3dlx-view')]
+    model, = relevant
+    assert model['layout'] == 'runtime-rnc-f3dlx-model'
+    assert [mesh['data'] for mesh in model['meshes']] == ['local', 'view']
+
+
+@pytest.mark.parametrize('layout', ['runtime-rnc-f3dlx-model', 'runtime-rnc-f3dlx-view'])
+def test_rnc_meshes_keep_distinct_lighting_evidence(tmp_path, monkeypatch, layout):
+    from decompassets.n64 import runtime_packed_graphics
+
+    rom = tmp_path / 'game.z64'
+    rom.write_bytes(bytes.fromhex('80371240') + b'original')
+    monkeypatch.setattr(runtime_textures.emulator, 'installed', lambda: tmp_path)
+
+    def run(path, vis, *, dumps, **kwargs):
+        for dump in dumps.values():
+            dump.write_bytes(b'game' if kwargs.get('inputs') else b'title')
+        return runtime_textures.emulator.Run(vis=vis)
+
+    def packed(image, snapshots, *, progress):
+        first = dict(name='Mesh 1', data='a', color_flags=[False], faces=[[0, 1, 2]], vertices=3, triangles=1)
+        second = dict(name='Mesh 2', data='a', color_flags=[True], faces=[[0, 1, 2]], vertices=3, triangles=1)
+        meshes = [first, second] if b'game' in snapshots else [first]
+        return [dict(offset=100, size=16, digest='same', layout=layout, meshes=meshes,
+                     vertices=3*len(meshes), triangles=len(meshes))]
+
+    monkeypatch.setattr(runtime_textures.emulator, 'run', run)
+    monkeypatch.setattr(detector, 'regions', lambda image, snapshots: [dict(offset=1, size=1, layout='texture')])
+    monkeypatch.setattr(runtime_packed_graphics, 'regions', packed)
+    assets = runtime_textures.observe(b'image', rom, sha1(rom.read_bytes()).hexdigest())
+    model = next(asset for asset in assets if asset['layout'] == layout)
+    assert [mesh['color_flags'] for mesh in model['meshes']] == [[False], [True]]
+
+
+def test_view_meshes_keep_distinct_materials_across_captures(tmp_path, monkeypatch):
+    from decompassets.n64 import runtime_packed_graphics
+
+    rom = tmp_path / 'game.z64'
+    rom.write_bytes(bytes.fromhex('80371240') + b'original')
+    monkeypatch.setattr(runtime_textures.emulator, 'installed', lambda: tmp_path)
+
+    def run(path, vis, *, dumps, **kwargs):
+        for dump in dumps.values():
+            dump.write_bytes(b'game' if kwargs.get('inputs') else b'title')
+        return runtime_textures.emulator.Run(vis=vis)
+
+    def packed(image, snapshots, *, progress):
+        mesh = dict(name='Mesh', data='a', matrices=[[1, 0]], faces=[[0, 1, 2]], vertices=3, triangles=1,
+                    uv_scales=[[32768, 32768]], face_materials=[0],
+                    materials=[dict(source=2 if b'game' in snapshots else 1)])
+        return [dict(offset=100, size=16, digest='same', layout='runtime-rnc-f3dlx-view',
+                     meshes=[mesh], vertices=3, triangles=1)]
+
+    monkeypatch.setattr(runtime_textures.emulator, 'run', run)
+    monkeypatch.setattr(detector, 'regions', lambda image, snapshots: [dict(offset=1, size=1, layout='texture')])
+    monkeypatch.setattr(runtime_packed_graphics, 'regions', packed)
+    assets = runtime_textures.observe(b'image', rom, sha1(rom.read_bytes()).hexdigest())
+    model = next(asset for asset in assets if asset['layout'] == 'runtime-rnc-f3dlx-view')
+    assert [mesh['materials'][0]['source'] for mesh in model['meshes']] == [1, 2]
+
+
+def test_view_meshes_keep_captured_palette_variants(tmp_path, monkeypatch):
+    from decompassets.n64 import runtime_packed_graphics
+
+    rom = tmp_path / 'game.z64'
+    rom.write_bytes(bytes.fromhex('80371240') + b'original')
+    monkeypatch.setattr(runtime_textures.emulator, 'installed', lambda: tmp_path)
+
+    def run(path, vis, *, dumps, **kwargs):
+        for dump in dumps.values():
+            dump.write_bytes(b'game' if kwargs.get('inputs') else b'title')
+        return runtime_textures.emulator.Run(vis=vis)
+
+    def packed(image, snapshots, *, progress):
+        palette = '11' if b'game' in snapshots else '00'
+        mesh = dict(name='Mesh', data='a', matrices=[[1, 0]], faces=[[0, 1, 2]], vertices=3, triangles=1,
+                    uv_scales=[[32768, 32768]], face_materials=[0],
+                    materials=[dict(source=1, captured_palette=palette)])
+        return [dict(offset=100, size=16, digest='same', layout='runtime-rnc-f3dlx-view',
+                     meshes=[mesh], vertices=3, triangles=1)]
+
+    monkeypatch.setattr(runtime_textures.emulator, 'run', run)
+    monkeypatch.setattr(detector, 'regions', lambda image, snapshots: [dict(offset=1, size=1, layout='texture')])
+    monkeypatch.setattr(runtime_packed_graphics, 'regions', packed)
+    assets = runtime_textures.observe(b'image', rom, sha1(rom.read_bytes()).hexdigest())
+    model = next(asset for asset in assets if asset['layout'] == 'runtime-rnc-f3dlx-view')
+    assert [mesh['materials'][0]['captured_palette'] for mesh in model['meshes']] == ['00', '11']
+
+
+def test_packed_frame_meshes_keep_distinct_source_proofs(tmp_path, monkeypatch):
+    from decompassets.n64 import runtime_packed_graphics
+
+    rom = tmp_path / 'game.z64'
+    rom.write_bytes(bytes.fromhex('80371240') + b'original')
+    monkeypatch.setattr(runtime_textures.emulator, 'installed', lambda: tmp_path)
+
+    def run(path, vis, *, dumps, **kwargs):
+        for dump in dumps.values():
+            dump.write_bytes(b'game' if kwargs.get('inputs') else b'title')
+        return runtime_textures.emulator.Run(vis=vis)
+
+    def packed(image, snapshots, *, progress):
+        first = dict(name='Mesh', data='a', faces=[[0, 1, 2]], frames=[10, 20],
+                     source_header=30, source_size=50, source_digest='same', vertices=3, triangles=1)
+        second = dict(first, source_header=40)
+        meshes = [first, second] if b'game' in snapshots else [first]
+        return [dict(offset=100, size=50, layout='runtime-f3dlx-packed-frames', meshes=meshes,
+                     vertices=3*len(meshes), triangles=len(meshes))]
+
+    monkeypatch.setattr(runtime_textures.emulator, 'run', run)
+    monkeypatch.setattr(detector, 'regions', lambda image, snapshots: [dict(offset=1, size=1, layout='texture')])
+    monkeypatch.setattr(runtime_packed_graphics, 'regions', packed)
+    assets = runtime_textures.observe(b'image', rom, sha1(rom.read_bytes()).hexdigest())
+    model = next(asset for asset in assets if asset['layout'] == 'runtime-f3dlx-packed-frames')
+    assert [mesh['source_header'] for mesh in model['meshes']] == [30, 40]
+
+
+def test_runtime_observation_distinguishes_captured_and_inferred_graphics(tmp_path, monkeypatch):
+    rom = tmp_path / 'game.z64'
+    rom.write_bytes(bytes.fromhex('80371240') + b'original')
+    monkeypatch.setattr(runtime_textures.emulator, 'installed', lambda: tmp_path)
+
+    def run(path, vis, *, dumps, timeout, **kwargs):
+        for dump in dumps.values():
+            dump.write_bytes(b'ram')
+        return SimpleNamespace(timed_out=False)
+
+    monkeypatch.setattr(runtime_textures.emulator, 'run', run)
+    monkeypatch.setattr(detector, 'regions', lambda image, snapshots: [
+        dict(offset=1, size=1, layout='one', kind='image', confidence='validated'),
+        dict(offset=2, size=1, layout='two', kind='image', confidence='inferred'),
+    ])
+    log = []
+    runtime_textures.observe(b'analysis', rom, sha1(rom.read_bytes()).hexdigest(), log=log.append)
+    assert any('Found 1 graphics regions backed by runtime' in line and
+               '1 regions use inferred runtime-correlated data' in line for line in log)
+    captured = dict(confidence='validated')
+    inferred = dict(confidence='inferred')
+    assert runtime_textures._prefer_captured(captured, inferred) is captured
+    assert runtime_textures._prefer_captured(inferred, captured) is captured
+
+
+def test_runtime_rescan_does_not_replace_a_captured_sprite_with_an_inference(tmp_path, monkeypatch):
+    from decompassets.n64 import runtime_packed_graphics
+
+    rom = tmp_path / 'game.z64'
+    rom.write_bytes(bytes.fromhex('80371240') + b'original')
+    monkeypatch.setattr(runtime_textures.emulator, 'installed', lambda: tmp_path)
+
+    def run(path, vis, *, dumps, timeout, **kwargs):
+        for dump in dumps.values():
+            dump.write_bytes(b'ram')
+        return SimpleNamespace(timed_out=False)
+
+    monkeypatch.setattr(runtime_textures.emulator, 'run', run)
+    monkeypatch.setattr(detector, 'regions', lambda *_: [])
+    captured = dict(offset=1, size=1, layout='runtime-indexed-sprite-stream', kind='image',
+                    confidence='validated', reason='captured')
+    inferred = dict(captured, confidence='inferred', reason='inferred')
+    monkeypatch.setattr(runtime_packed_graphics, 'regions', lambda *args, **kwargs: [captured, inferred])
+    assets = runtime_textures.observe(b'analysis', rom, sha1(rom.read_bytes()).hexdigest())
+    assert len(assets) == 1
+    assert assets[0]['confidence'] == 'validated' and assets[0]['reason'] == 'captured'
+
+
+def test_requested_scene_passes_submitted_tasks_to_compressed_asset_readers(tmp_path, monkeypatch):
+    from decompassets.n64 import (
+        runtime_dictionary_sprites,
+        runtime_lsb_lz,
+        runtime_lzw_model_evidence,
+        runtime_packed_graphics,
+    )
+
+    rom = tmp_path/'game.z64'
+    rom.write_bytes(bytes.fromhex('80371240') + b'original')
+    monkeypatch.setattr(runtime_textures.emulator, 'installed', lambda: tmp_path)
+    monkeypatch.setattr(detector, 'regions', lambda *_: [])
+    monkeypatch.setattr(runtime_packed_graphics, 'regions', lambda *args, **kwargs: [])
+    monkeypatch.setattr(runtime_lsb_lz, 'has_resources', lambda *_: True)
+    monkeypatch.setattr(runtime_dictionary_sprites, 'has_resources', lambda *_: True)
+    calls = []
+    model = dict(offset=300, size=16, digest='example', layout='indexed-lzw-models', kind='3d model', confidence='inferred')
+
+    def run(path, vis, *, dumps=None, frame_dumps=None, vi_frame_dumps=None, **kwargs):
+        for dump in (dumps or {}).values():
+            dump.write_bytes(b'ram')
+        for dump in (frame_dumps or {}).values():
+            dump.write_bytes(b'opening')
+            Path(str(dump)+'.task').write_bytes(b'task')
+        if vi_frame_dumps:
+            calls.append((vis, kwargs.get('inputs'), kwargs.get('controller_pak'), sorted(vi_frame_dumps)))
+            for dump in vi_frame_dumps.values():
+                dump.write_bytes(b'late')
+                Path(str(dump)+'.task').write_bytes(b'task')
+        return runtime_textures.emulator.Run(vis=vis, frame_dumps=frame_dumps or {})
+
+    monkeypatch.setattr(runtime_textures.emulator, 'run', run)
+    monkeypatch.setattr(runtime_lsb_lz, 'regions', lambda image, frames, **kwargs:
+                        [dict(offset=100, size=16, kind='image', layout=runtime_lsb_lz.LAYOUT)]
+                        if any(ram == b'late' and task == b'task' for ram, task in frames) else [])
+    monkeypatch.setattr(runtime_dictionary_sprites, 'regions', lambda image, frames, **kwargs:
+                        [dict(offset=200, size=16, kind='image', layout=runtime_dictionary_sprites.LAYOUT)]
+                        if any(ram == b'late' and task == b'task' for ram, task in frames) else [])
+    monkeypatch.setattr(runtime_lzw_model_evidence, 'corroborate', lambda image, frames, assets, **kwargs:
+                        [dict(model, runtime_evidence=[dict(mesh=0, observed_quads=8, source_quads=10)])]
+                        if assets and any(ram == b'late' and task == b'task' for ram, task in frames) else [])
+    result = runtime_textures.observe(b'image', rom, sha1(rom.read_bytes()).hexdigest(),
+        context={'paired_assets':[model], 'runtime_scene':dict(vis=12000, inputs='600:START,608:', controller_pak=True)})
+    assert calls == [(12000, '600:START,608:', True, [6000, 9000, 10800, 11880])]
+    assert any(asset.get('layout') == runtime_lsb_lz.LAYOUT for asset in result)
+    assert any(asset.get('layout') == runtime_dictionary_sprites.LAYOUT for asset in result)
+    assert next(asset for asset in result if asset.get('layout') == 'indexed-lzw-models')['runtime_evidence'][0]['observed_quads'] == 8
+    assert 'runtime_evidence' not in model
+
+
+def test_runtime_model_evidence_replaces_the_matching_static_model(monkeypatch):
+    from decompassets import n64
+    from decompnet.consoles.n64 import Nintendo64
+
+    model = dict(offset=300, size=16, digest='one', layout='indexed-lzw-models', kind='3d model')
+    other = dict(offset=400, size=16, digest='two', layout='indexed-lzw-models', kind='3d model')
+    enriched = dict(model, runtime_evidence=[dict(mesh=0, observed_quads=8, source_quads=10)])
+    monkeypatch.setattr(n64, 'regions', lambda *args, **kwargs: [model, other])
+    monkeypatch.setattr(runtime_textures, 'observe', lambda *args, **kwargs: [enriched])
+    assert Nintendo64().asset_regions(b'image', context={'runtime_rom':'game'}) == [other, enriched]

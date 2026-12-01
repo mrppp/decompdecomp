@@ -133,7 +133,7 @@ def test_startup_trap_before_cp0_helper_preserves_its_entry(tmp_path, case):
         assert not preserved_startup_trap(cfg,image,at,vram,8)
 
 
-@pytest.mark.parametrize('case', ['valid', 'other_load', 'zero_dest', 'not_load', 'named', 'pointer', 'branch', 'no_rsp'])
+@pytest.mark.parametrize('case', ['valid', 'other_load', 'partial_store', 'zero_dest', 'not_load', 'named', 'pointer', 'branch', 'no_rsp'])
 def test_startup_trap_before_verified_graphics_bootstrap(tmp_path, monkeypatch, case):
     from decompnet.consoles.n64 import rsp_prefix
     from decompnet.consoles.n64.boot_mapping import extend_startup_trap, preserved_startup_trap
@@ -141,13 +141,14 @@ def test_startup_trap_before_verified_graphics_bootstrap(tmp_path, monkeypatch, 
     path, rom, _, _ = layout(tmp_path)
     image = bytearray(rom);at=0x1080;vram=at+0x7ffff400
     target = vram if case=='named' else vram+0x100
-    word = {'other_load':0x8c13010c, 'zero_dest':0x8c000000, 'not_load':0x0c000000}.get(case,0x8c430760)
+    word = {'other_load':0x8c13010c, 'partial_store':0xa9f0effb, 'zero_dest':0x8c000000,
+            'not_load':0x0c000000}.get(case,0x8c430760)
     struct.pack_into('>4I',image,at-8,0x0c000000 | ((target>>2)&0x3ffffff),0,0x0001008d,word)
     if case=='pointer':struct.pack_into('>I',image,0x1010,vram+4)
     if case=='branch':struct.pack_into('>I',image,at+28,0x08000000 | ((vram>>2)&0x3ffffff))
     monkeypatch.setattr(rsp_prefix,'graphics_spans',lambda _:[(at+8,at+0x100)] if case!='no_rsp' else [])
-    assert extend_startup_trap(path,image,log=lambda *_:None) == (case in ('valid','other_load'))
-    if case in ('valid','other_load'):
+    assert extend_startup_trap(path,image,log=lambda *_:None) == (case in ('valid','other_load','partial_store'))
+    if case in ('valid','other_load','partial_store'):
         cfg=yaml.safe_load(path.read_text())
         assert preserved_startup_trap(cfg,image,at,vram,8)
         assert not preserved_startup_trap(cfg,image,at,vram,4)
@@ -171,6 +172,65 @@ def test_boot_data_terminator_precedes_a_called_aligned_frame(tmp_path, referenc
                      call, 0, 0x8fbf0014, 0x03e00008, 0x27bd0018)
     assert extend_startup_data(path, image) != referenced
     assert segments_from_config(path)[0].rom_end == at+(0 if referenced else 4)
+
+
+@pytest.mark.parametrize('case', ['valid', 'not_called', 'called_word', 'pointer', 'no_string', 'open_body'])
+def test_boot_string_ending_before_called_frame_keeps_its_trailing_word(tmp_path, case):
+    from decompnet.consoles.n64.boot_mapping import extend_startup_data
+
+    path, rom, _, _ = layout(tmp_path)
+    cfg = yaml.safe_load(path.read_text())
+    entry, main = cfg['segments'][:2]
+    entry['subsegments'].append([0x1020, 'data'])
+    at, address = 0x107c, 0x8000047c
+    main.update(start=at, vram=address, subsegments=[[at, 'c', 'main']])
+    path.write_text(yaml.safe_dump(cfg))
+    image = bytearray(rom)
+    target = address if case == 'called_word' else address+4
+    call = 0 if case == 'not_called' else 0x0c000000 | ((target >> 2) & 0x3ffffff)
+    struct.pack_into('>I', image, 0x1000, call)
+    image[at-8:at] = b'    \0ABC' if case != 'no_string' else bytes(8)
+    struct.pack_into('>8I', image, at, 0x44454647, 0x27bdffe8, 0xafbf0014,
+                     0, 0, 0x8fbf0014, 0x03e00008, 0x27bd0018)
+    if case == 'pointer':
+        struct.pack_into('>I', image, 0x1100, address)
+    if case == 'open_body':
+        struct.pack_into('>I', image, at+24, 0)
+    assert extend_startup_data(path, image) == (case == 'valid')
+    assert segments_from_config(path)[0].rom_end == at+(4 if case == 'valid' else 0)
+
+
+@pytest.mark.parametrize('case', ['closed', 'discovered', 'uncalled', 'unclosed', 'aligned_pointer'])
+def test_unaligned_address_bytes_inside_called_code_do_not_hide_boot_data(tmp_path, case):
+    from decompnet.consoles.n64.boot_mapping import extend_startup_data
+
+    path, rom, _, _ = layout(tmp_path)
+    cfg = yaml.safe_load(path.read_text())
+    entry, main = cfg['segments'][:2]
+    entry['subsegments'].append([0x1020, 'data'])
+    at, address = 0x103c, 0x8030003c
+    entry['vram'] = 0x80300000
+    main.update(start=at, vram=address, subsegments=[[at, 'c', 'main']])
+    start = (len(rom)+3) & ~3
+    code_address = 0x80200000
+    cfg['segments'][-1] = ({'type': 'bin', 'start': start} if case == 'discovered' else
+                           {'name': 'checked', 'type': 'code', 'start': start, 'vram': code_address,
+                            'subsegments': [[start, 'c', 'checked']]})
+    cfg['segments'].append([start+0x40])
+    path.write_text(yaml.safe_dump(cfg))
+    image = bytearray(rom + bytes(start+0x40-len(rom)))
+    struct.pack_into('>I', image, 0x1000, 0x0c000000 | (((address+4) >> 2) & 0x3ffffff))
+    image[at-8:at] = b'    \0ABC'
+    struct.pack_into('>8I', image, at, 0x44454647, 0x27bdffe8, 0xafbf0014,
+                     0, 0, 0x8fbf0014, 0x03e00008, 0x27bd0018)
+    call = 0 if case == 'uncalled' else 0x0c000000 | (((code_address+8) >> 2) & 0x3ffffff)
+    struct.pack_into('>10I', image, start, call, 0, 0x27bdffe8, 0xafbf0014,
+                     0x44803000, 0x3c028000, 0x8fbf0014,
+                     0 if case == 'unclosed' else 0x03e00008, 0x27bd0018, 0)
+    if case == 'aligned_pointer':
+        struct.pack_into('>I', image, start+0x38, address)
+    found = [(start, start+0x40, code_address)] if case == 'discovered' else []
+    assert extend_startup_data(path, image, found=found) == (case in ('closed', 'discovered'))
 
 
 @pytest.mark.parametrize('trap', [0, 0x0000000d])
@@ -275,3 +335,58 @@ def test_startup_trap_before_code_pointer_table(tmp_path, case):
     if case == 'valid':
         cfg = yaml.safe_load(path.read_text())
         assert preserved_startup_trap(cfg, image, at, vram, 4)
+
+
+@pytest.mark.parametrize('case', ['valid', 'named_pointer', 'direct', 'materialized', 'found_direct',
+                                  'nonzero', 'not_trap', 'not_stubs', 'entry_data', 'unaligned', 'found_overlap', 'bss'])
+def test_post_trap_nop_stays_in_boot_before_unreferenced_return_stubs(tmp_path, case):
+    from decompnet.consoles.n64.boot_mapping import extend_startup_trap_nop, preserved_startup_trap_nop
+
+    path, old, _, _ = layout(tmp_path)
+    cfg = yaml.safe_load(path.read_text())
+    entry, main = cfg['segments'][:2]
+    at, address = 0x103c, 0x8000043c
+    main.update(start=at, vram=address, subsegments=[[at, 'c', 'main']])
+    if case == 'entry_data':
+        entry['subsegments'].append([0x1020, 'data'])
+    if case == 'bss':
+        main['bss_size'] = 16
+    if case == 'unaligned':
+        main['vram'] += 4
+    image = bytearray(old)
+    struct.pack_into('>12I', image, at-12, 0x0c000a60, 0, 0x0001008d, 0,
+                     *([0x03e00008, 0]*4))
+    if case == 'named_pointer':
+        struct.pack_into('>I', image, 0x1090, address)
+    if case == 'direct':
+        struct.pack_into('>I', image, 0x1090, 0x0c000000 | ((address >> 2) & 0x3ffffff))
+    if case == 'materialized':
+        struct.pack_into('>2I', image, 0x1090, 0x3c088000, 0x3508043c)
+    if case == 'found_direct':
+        start = len(image)
+        image.extend(struct.pack('>2I', 0x0c000000 | ((address >> 2) & 0x3ffffff), 0))
+        found = [(start, start+8, 0x80100000)]
+    elif case == 'found_overlap':
+        start = len(image)
+        image.extend(bytes(8))
+        found = [(start, start+8, address)]
+    else:
+        found = []
+    if case == 'nonzero':
+        struct.pack_into('>I', image, at, 0x24020001)
+    if case == 'not_trap':
+        struct.pack_into('>I', image, at-4, 0)
+    if case == 'not_stubs':
+        struct.pack_into('>I', image, at+4, 0x24020001)
+    path.write_text(yaml.safe_dump(cfg, sort_keys=False))
+    assert extend_startup_trap_nop(path, bytes(image), log=lambda _: None, found=found) == (case == 'valid')
+    result = yaml.safe_load(path.read_text())['segments'][1]
+    assert result['start'] == at + (4 if case == 'valid' else 0)
+    if case == 'valid':
+        updated = yaml.safe_load(path.read_text())
+        assert preserved_startup_trap_nop(updated, bytes(image), at, address, 4)
+        updated['segments'][1]['subsegments'].append([at + 12, 'c', 'next'])
+        assert preserved_startup_trap_nop(updated, bytes(image), at, address, 4)
+        assert not preserved_startup_trap_nop(updated, bytes(image), at, address, 8)
+        struct.pack_into('>I', image, 0x1090, address)
+        assert not preserved_startup_trap_nop(updated, bytes(image), at, address, 4)

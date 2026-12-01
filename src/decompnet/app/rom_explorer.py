@@ -369,7 +369,7 @@ def loader_contracts(net,slug,data=None):
 def _preview_settings(options):
     from ..rom.asset_formats import FORMATS, PALETTES
     if not isinstance(options,dict):raise NetworkError('Preview settings must be named fields.')
-    allowed={'format','offset','source','block_offset','width','height','palette_offset','palette_block_offset','palette_rom_offset','palette_format','flip_y','channels','rate','length','frame','palette','mip','sample','mesh','texture','record_page','record_component','assembly','animation','dialogue_scene','dialogue_speaker'}
+    allowed={'format','offset','source','block_offset','width','height','palette_offset','palette_block_offset','palette_rom_offset','palette_format','flip_y','channels','rate','length','frame','palette','mip','sample','start_seconds','mesh','texture','record_page','record_component','assembly','animation','dialogue_scene','dialogue_speaker'}
     if set(options)-allowed:raise NetworkError('Use only the listed preview controls.')
     if options.get('format','auto') not in FORMATS or options.get('palette_format','rgba5551-be') not in PALETTES:
         raise NetworkError('Choose a listed preview format and palette format.')
@@ -403,10 +403,12 @@ def _asset_read(net,slug,data,read, *, detect=False):
     detected=row.get('detected_asset')
     view = data.get('asset_view')
     if detect and view is not None and options.get('format', 'auto') == 'auto' and options.get('source', 'rom') == 'rom':
-        if view not in ('image', '3d model'):
+        kind, separator, layout = view.partition(':') if isinstance(view, str) else ('', '', '')
+        if kind not in ('image', '3d model') or separator and not layout:
             raise NetworkError('Choose a texture or model preview.')
         detected = next((asset for asset in row['evidence']
-                         if asset.get('kind') == view and 'preview_settings' in asset), None)
+                         if asset.get('kind') == kind and 'preview_settings' in asset
+                         and (not separator or asset.get('layout') == layout)), None)
         if detected is None:
             raise NetworkError('This region has no detected asset for that view. Scan ROM Explorer again.')
     using_detected=bool(detect and detected and options.get('format','auto')=='auto' and

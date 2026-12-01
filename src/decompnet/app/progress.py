@@ -245,12 +245,66 @@ def _read_once(folder: Path, *, cache=None) -> dict[str, str]:
     return saves.join_files(files)
 
 
+def _committed_layout(folder: Path) -> dict[str, int]:
+    """Each function's address by name in the folder's last commit; empty without one that can be read."""
+    from .repository_git import git
+    try:
+        manifest = json.loads(git(folder, "show", f"HEAD:./{saves.MANIFEST}"))
+        return {entry["name"]: entry["vram"] for entry in manifest["layout"] if isinstance(entry["vram"], int)}
+    except (NetworkError, ValueError, TypeError, KeyError):
+        return {}
+
+
+def _follow_renames(net, store, pid: int, folder: Path, disk: dict[str, str], manifest: dict, files: list[str],
+                    layout: set[str], report) -> None:
+    """Save each match in `files`, under a name its function no longer has, as the function's current name too, for
+    the normal check to judge. Its old name's address, in the folder or its last commit, says which function it is.
+    Moved to unlisted/ alone, which Git ignores, a match became a deletion that a merge then took as intended.
+    Only when that is certain: one open function at the address, with no match saved. The caller keeps the
+    original in unlisted/."""
+    old = _committed_layout(folder)
+    for name, info in (manifest.get("functions") or {}).items():
+        if isinstance(info, dict) and isinstance(info.get("vram"), int):
+            old.setdefault(name, info["vram"])
+    old.update((entry["name"], entry["vram"]) for entry in manifest.get("layout") or []
+               if isinstance(entry, dict) and isinstance(entry.get("vram"), int))
+    rows = metadata_rows(store, ("name", "vram", "status"),
+                         "SELECT name,vram,status FROM functions WHERE project_id=?", pid)
+    at, current = {}, {row["name"] for row in rows}
+    for row in rows:
+        at.setdefault(row["vram"], []).append(row)
+    # Its C can also call functions renamed since: `updateHudMessages()` no longer links once that is func_800694C0.
+    renames = {name: at[vram][0]["name"] for name, vram in old.items()
+               if name not in current and len(at.get(vram, ())) == 1}
+    by_file = {saves._source_file(name): name for name in renames}
+    followed = []
+    for path in files:
+        name = by_file.get(Path(path).name)
+        if name is None:
+            continue
+        row = at[old[name]][0]
+        target = "src/" + saves._source_file(row["name"])
+        if (row["status"] != "open" or Path(target).name not in layout or target in disk
+                or (folder / target).exists()):
+            continue
+        text = rename_identifiers(disk[path], renames)
+        temporary = folder / (target + ".tmp")
+        temporary.write_text(text, encoding="utf-8", newline="\n")
+        os.replace(temporary, folder / target)
+        disk[target] = text
+        followed.append(f"{name} -> {row['name']}")
+    if followed:
+        shown = ", ".join(followed[:5]) + (f" and {len(followed) - 5} more" if len(followed) > 5 else "")
+        report(f"{shown}: saved match(es) of renamed functions, saved under their new names to be checked")
+
+
 def _repair(net, pid: int, folder: Path, disk: dict[str, str], report) -> dict[str, str]:
     """What a folder an older version wrote lacks, put right before it's checked (#167: a PS2 project's folder, kept
     since before the folder was read back, stopped opening):
     - a header its manifest names but include/ lacks is written again from the project: it's the app's own output;
     - a source in src/ or best/ of no function in its layout nor in the project (a function's file under a name it
-      no longer has) moves to unlisted/, kept as it is and not judged, so it stops the project no more. One the
+      no longer has) moves to unlisted/, kept as it is and not judged, so it stops the project no more. A
+      match whose function was renamed is first saved under its new name too (_follow_renames). One the
       project still has is added to the layout from the database, unless another layout entry holds its address
       (a layout edit renamed it): that one is left, and `_manifest` refuses that edit.
     A manifest it can't read, or one with no layout, is left to `_manifest` to say what's wrong."""
@@ -283,28 +337,46 @@ def _repair(net, pid: int, folder: Path, disk: dict[str, str], report) -> dict[s
         # `_manifest` refused the folder, and since every tool call syncs first, every helper's every tool failed
         # with "Add func_… to the function layout". The database knows where it is: add it, when no entry of the
         # layout holds its address (one that does is a layout edit that renamed it, which `_manifest` refuses).
-        taken = {entry.get("vram") for entry in manifest.get("layout") or [] if isinstance(entry, dict)}
+        by_vram = {entry.get("vram"): entry for entry in manifest.get("layout") or []
+                   if isinstance(entry, dict) and isinstance(entry.get("vram"), int)}
         missing = sorted({Path(name).name for name in disk if name.startswith(("src/", "best/"))
                           and Path(name).name not in layout and Path(name).name in by_file})
         added = []
+        renamed = []
         for file in missing:
             row = by_file[file]
-            if isinstance(row["vram"], int) and isinstance(row["size"], int) and row["size"] > 0 \
-                    and row["vram"] not in taken:
-                manifest["layout"].append({"name": row["name"], "vram": row["vram"], "size": row["size"],
-                                           "status": "asm" if row["status"] == "asm" else "open"})
-                taken.add(row["vram"])
+            if not (isinstance(row["vram"], int) and isinstance(row["size"], int) and row["size"] > 0):
+                continue
+            existing = by_vram.get(row["vram"])
+            if existing is None:
+                entry = {"name": row["name"], "vram": row["vram"], "size": row["size"],
+                         "status": "asm" if row["status"] == "asm" else "open"}
+                manifest["layout"].append(entry)
+                by_vram[row["vram"]] = entry
                 layout.add(file)
                 added.append(row["name"])
-        if added:
+            else:
+                old_name = existing["name"]
+                old_file = saves._source_file(old_name)
+                if (re.match(r"^(?:func|sub)_[0-9A-Fa-f]+", str(old_name))
+                        and f"src/{old_file}" not in disk and f"best/{old_file}" not in disk):
+                    existing["name"] = row["name"]
+                    layout.discard(old_file)
+                    layout.add(file)
+                    renamed.append(f"{old_name} -> {row['name']}")
+        if added or renamed:
             manifest["layout"].sort(key=lambda entry: (entry.get("vram") if isinstance(entry.get("vram"), int)
                                                        else -1, str(entry.get("name"))))
             disk[saves.MANIFEST] = (saves.manifest_text(manifest) if manifest.get("format") in saves.SPLIT_FORMATS
                                     else json.dumps(manifest, indent=1) + "\n")
             for name, text in saves.split_manifest(disk[saves.MANIFEST]).items():
                 (folder / name).write_text(text, encoding="utf-8")
-            shown = ", ".join(added[:5]) + (f" and {len(added) - 5} more" if len(added) > 5 else "")
-            report(f"{shown}: saved C of the project's function(s) the folder's layout lacked; added to the layout")
+            if added:
+                shown = ", ".join(added[:5]) + (f" and {len(added) - 5} more" if len(added) > 5 else "")
+                report(f"{shown}: saved C of the project's function(s) the folder's layout lacked; added to the layout")
+            if renamed:
+                shown = ", ".join(renamed[:5]) + (f" and {len(renamed) - 5} more" if len(renamed) > 5 else "")
+                report(f"{shown}: updated stale auto-generated layout name(s) in progress/decompdecomp.json")
     if _ignores_case(folder):
         # A file spelled like a former name that differs only in capitals from a current function's (a rename after
         # two names clashed) is that function's file on this disk: it would hide the function's real C forever.
@@ -313,9 +385,17 @@ def _repair(net, pid: int, folder: Path, disk: dict[str, str], report) -> dict[s
         folded = {name.lower() for name in known}
         left = sorted(set(left) | {name for name in disk if name.startswith(("src/", "best/"))
                                    and Path(name).name not in known and Path(name).name.lower() in folded})
+    if matches := [name for name in left if name.startswith("src/")]:
+        _follow_renames(net, store, pid, folder, disk, manifest, matches, layout, report)
     for name in left:
-        (folder / "unlisted" / name).parent.mkdir(parents=True, exist_ok=True)
-        os.replace(folder / name, folder / "unlisted" / name)
+        kept = folder / "unlisted" / name
+        kept.parent.mkdir(parents=True, exist_ok=True)
+        # An earlier file there can be the only copy of other C: never replace it with this one.
+        number = 1
+        while kept.exists() and kept.read_bytes() != (folder / name).read_bytes():
+            number += 1
+            kept = (folder / "unlisted" / name).with_suffix(f".{number}.c")
+        os.replace(folder / name, kept)
         del disk[name]
     if left:
         report(f"{len(left)} file(s) in src/ and best/ are of no function of the project (a function's file under a "

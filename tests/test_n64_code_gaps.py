@@ -8,6 +8,28 @@ from decompnet.consoles.n64.code import aligned_gaps, complete_gaps, mapped_data
 LEAF = [0x24020001, 0x24420001, 0x03e00008, 0]
 
 
+def test_final_function_subsumes_only_unentered_staged_suffixes(monkeypatch):
+    from types import SimpleNamespace
+
+    from decompnet.arch import mips_references
+    from decompnet.consoles.n64.code import _represented_deferred
+
+    address = 0x80001008
+    body = (8, 24, address)
+    owner = SimpleNamespace(rom=0, size=24, vram=0x80001000, entry_aliases={})
+    segment = SimpleNamespace(rom_start=0, rom_end=40, vram=0x80001000)
+    image = bytes(40)
+    monkeypatch.setattr(mips_references, 'references', lambda *_: [])
+    assert _represented_deferred([body], [owner], image, [segment]) == {body}
+    assert not _represented_deferred([body], [owner], image, [segment], {address})
+    assert not _represented_deferred([body], [owner], image[:32]+address.to_bytes(4, 'big')+image[36:], [segment])
+    assert not _represented_deferred([(8, 20, address)], [owner], image, [segment])
+    monkeypatch.setattr(mips_references, 'references', lambda *_: [(address, 32, 'call')])
+    assert not _represented_deferred([body], [owner], image, [segment])
+    owner.entry_aliases[address] = 'entry'
+    assert _represented_deferred([body], [owner], image, [segment], {address}) == {body}
+
+
 @pytest.mark.parametrize('outcome', ['partial', 'lost_existing', 'no_progress', 'resplit_error'])
 def test_import_keeps_safe_recovered_entries_and_rolls_back_unsafe_resplits(tmp_path, monkeypatch, outcome):
     from types import SimpleNamespace
@@ -45,6 +67,10 @@ def test_import_keeps_safe_recovered_entries_and_rolls_back_unsafe_resplits(tmp_
     result = code.finish_import(base, tmp_path, 'rom.z64', console, log=lambda *_: None)
     assert result is (updated if outcome == 'partial' else base)
     assert config.read_text() == ('updated' if outcome == 'partial' else 'original')
+    note, = result.coverage_notes
+    assert 'Scan for missing code' in note and '0x80001020' in note
+    assert ('0x80001010' in note) == (outcome != 'partial')
+    assert ('1 existing function would change' in note) == (outcome == 'lost_existing')
 
 
 def test_prepared_resplit_removes_stale_assembly_without_recreating_the_config(tmp_path, monkeypatch):
@@ -69,6 +95,24 @@ def test_prepared_resplit_removes_stale_assembly_without_recreating_the_config(t
     assert split.resplit_prepared(tmp_path, 'rom.z64', object(), previous) == 'new split'
     assert calls[0][2] == config and calls[0][3] == 'image.z64'
     assert config.read_text() == 'prepared'
+
+
+def test_failed_import_recovery_is_visible_in_coverage_notes(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from decompnet.consoles.n64 import code
+
+    config = tmp_path / 'game.yaml'
+    config.write_text('original')
+    (tmp_path / 'rom.z64').write_bytes(bytes(64))
+    base = SimpleNamespace(config_path=config, image='rom.z64', functions=[], coverage_notes=['Earlier note'])
+    console = SimpleNamespace(observe_indirect_calls=lambda *_: {'observations': [], 'complete': True})
+    def fail(*_args, **_kwargs):
+        raise ValueError('cannot inspect the split')
+    monkeypatch.setattr(code, 'missed_functions', fail)
+    assert code.finish_import(base, tmp_path, 'rom.z64', console, log=lambda *_: None) is base
+    assert base.coverage_notes == ['Earlier note',
+        'Import could not finish looking for additional code. Use Scan for missing code to retry.']
 
 
 def test_import_repeats_recovery_until_no_more_bodies(tmp_path, monkeypatch):
@@ -128,6 +172,29 @@ def test_import_keeps_runtime_evidence_only_for_retained_bodies(tmp_path, monkey
     result = code.finish_import(first, tmp_path, 'rom.z64', console, log=lambda *_: None)
     assert result.runtime_memory['contexts'] == [
         {'body': [16, 24, 0x80001010], 'bank': [0, 64, 0x80001000]}]
+
+
+def test_import_does_not_report_a_deferred_body_recovered_on_a_later_pass(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from decompnet.consoles.n64 import code
+    from decompnet.rom import split
+
+    config = tmp_path / 'game.yaml'
+    config.write_text('0')
+    (tmp_path / 'rom.z64').write_bytes(bytes(64))
+    functions = [SimpleNamespace(name=str(n), rom=n, size=8, vram=0x80001000+n) for n in (0, 16, 32)]
+    results = [SimpleNamespace(config_path=config, image='rom.z64', functions=functions[:n]) for n in (1, 2, 3)]
+    def recover(path, _image, _log, known):
+        if len(known) == 3:
+            return []
+        path.write_text(str(len(known)))
+        return [(16, 24, 0x80001010), (32, 40, 0x80001020)] if len(known) == 1 else [(32, 40, 0x80001020)]
+    monkeypatch.setattr(code, 'missed_functions', recover)
+    monkeypatch.setattr(split, 'resplit_prepared', lambda *_args, **_kwargs: results[int(config.read_text())])
+    console = SimpleNamespace(observe_indirect_calls=lambda *_: {'observations': [], 'complete': True})
+    result = code.finish_import(results[0], tmp_path, 'rom.z64', console, log=lambda *_: None)
+    assert result is results[2] and not result.coverage_notes
 
 
 def test_exact_sdk_body_before_a_function_uses_its_true_entry(monkeypatch):

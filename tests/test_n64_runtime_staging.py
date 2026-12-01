@@ -135,7 +135,10 @@ def test_staging_compares_both_splits_without_writing_the_project(tmp_path, monk
     assert runs == ['before', 'after']
     assert yaml.safe_load(config.read_text()) == original
     monkeypatch.setattr(runtime_staging, '_functions', lambda root: functions(root) if root.name == 'before' else {})
-    assert not runtime_staging.verify(config, b'abcdefgh', original, [candidate], lambda *_: None)
+    conflicts = []
+    assert not runtime_staging.verify(config, b'abcdefgh', original, [candidate], lambda *_: None,
+                                      on_conflict=conflicts.extend)
+    assert conflicts == [dict(rom_offset=0, vram=0x80000000, size=4)]
 
 
 def test_staging_refuses_paths_outside_the_project(tmp_path, monkeypatch):
@@ -294,3 +297,38 @@ def test_stored_assembly_requires_exact_labeled_bytes(tmp_path):
     assert not found
 
 
+
+
+def test_function_assembly_includes_matching_source(tmp_path):
+    from decompnet.rom import split
+
+    paths = [tmp_path / 'asm/nonmatchings/overlay/first.s',
+             tmp_path / 'asm/matchings/overlay/second.s',
+             tmp_path / 'asm/matchings/overlay/unit/third.s']
+    for path in paths:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('')
+    assert set(split._function_assembly(tmp_path)) == {(path, 'overlay') for path in paths}
+
+@pytest.mark.parametrize('independent_entry', [False, True])
+def test_staged_candidate_uses_proven_final_boundary_repair(tmp_path, monkeypatch, independent_entry):
+    from tests.test_automatic_boundaries import BASE, BODY, fixture
+
+    words = BODY + BODY
+    if independent_entry:
+        words[0] = 0x0c000000 | ((BASE + 48) >> 2 & 0x3ffffff)
+    image, functions, _ = fixture(words, cuts=(0, 32, 48, 64))
+    config = tmp_path / 'game.yaml'
+    cfg = {'options': {}, 'segments': [{'name': 'code', 'type': 'code', 'start': 0, 'vram': BASE}, [64]]}
+    config.write_text(yaml.safe_dump(cfg))
+
+    def splat(args, root, log, timeout):
+        directory = root / 'asm' / 'nonmatchings' / 'code'
+        directory.mkdir(parents=True)
+        for fn in functions[:1] if root.name == 'before' else functions:
+            (directory / (fn.name + '.s')).write_text(runtime_staging.split.function_asm(fn))
+
+    monkeypatch.setattr(runtime_staging.split, '_splat', splat)
+    candidate = {'rom_start': 32, 'rom_end': 64, 'vram': BASE + 32}
+    result = runtime_staging.verify(config, image, cfg, [candidate], lambda *_: None)
+    assert result is not independent_entry
