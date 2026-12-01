@@ -388,3 +388,106 @@ def test_quiet_long_frame_can_call_an_unambiguous_other_segment(tmp_path):
     assert mixed_code.refine(path, tmp_path, 'rom.bin', get('n64'), log=lambda _: None)
     cuts = [x[0] for x in yaml.safe_load(path.read_text())['segments'][1]['subsegments']]
     assert 0x40 in cuts and 0x40+len(body)*4 in cuts
+
+
+def test_call_across_split_bank_resolves_only_its_matching_scoped_mapping():
+    caller = Segment('caller', 0x100, 0x200, BASE, 'slot')
+    same_bank = Segment('same', 0x200, 0x300, BASE+0x100, 'slot')
+    other_bank = Segment('other', 0x400, 0x500, BASE+0x100, 'slot')
+    segments = [caller, same_bank, other_bank]
+    scopes = {0x100: 'slot', 0x200: 'slot', 0x400: 'slot'}
+    assert mixed_code._target_segment(BASE+0x120, caller, segments, scopes) == same_bank
+    assert mixed_code._target_segment(BASE+0x120, None, segments, scopes) is None
+    assert mixed_code._target_segment(BASE+0x120, caller, segments, {**scopes, 0x400: 'other'}) is None
+    ambiguous = Segment('duplicate', 0x200, 0x300, BASE+0x100, 'slot')
+    assert mixed_code._target_segment(BASE+0x120, caller, segments+[ambiguous], scopes) is None
+
+
+def test_called_closed_leaf_in_raw_output_is_recovered_but_uncalled_is_not(tmp_path):
+    leaf = [0x24820001, 0xac820000, 0x03e00008, 0]
+    path, console = project(tmp_path, body=leaf)
+    assert mixed_code.refine(path, tmp_path, 'rom.bin', console, log=lambda _: None)
+    assert 0x40 in [sub[0] for sub in yaml.safe_load(path.read_text())['segments'][0]['subsegments']]
+    other = tmp_path/'uncalled'
+    other.mkdir()
+    path, console = project(other, body=leaf, call=False)
+    assert not mixed_code.refine(path, other, 'rom.bin', console, log=lambda _: None)
+
+
+def test_leaf_transfer_guard_distinguishes_other_slot_occupants():
+    current = Segment('current', 0x100, 0x200, BASE, 'slot')
+    other = Segment('other', 0x400, 0x500, BASE, 'slot')
+    resident = Segment('resident', 0x600, 0x700, BASE+0x500)
+    scopes = {0x100: 'slot', 0x400: 'slot'}
+    assert mixed_code._transfer_reaches_bank(current, current, scopes)
+    assert not mixed_code._transfer_reaches_bank(other, current, scopes)
+    assert mixed_code._transfer_reaches_bank(resident, current, scopes)
+    assert mixed_code._transfer_reaches_bank(None, current, scopes)
+    assert mixed_code._transfer_reaches_bank(other, current, {0x100: 'slot', 0x400: 'different'})
+
+
+def test_called_entry_with_conditional_frame_delay_is_recovered(tmp_path):
+    body = [0x24020001, 0, 0x14400002, 0x27bdfff0, 0x24020003, 0x03e00008, 0x27bd0010]
+    path, console = project(tmp_path, body=body)
+    assert mixed_code.refine(path, tmp_path, 'rom.bin', console, log=lambda _: None)
+    assert 0x40 in [part[0] for part in yaml.safe_load(path.read_text())['segments'][0]['subsegments']]
+    other = tmp_path/'likely'
+    other.mkdir()
+    body[2] = 0x54400002
+    path, console = project(other, body=body)
+    assert not mixed_code.refine(path, other, 'rom.bin', console, log=lambda _: None)
+
+
+def test_byte_split_inside_raw_dlabel_does_not_discard_following_word_run(tmp_path):
+    """A .byte/.short split in a raw dlabel must not cause mixed_code to skip the rest of the file."""
+    path, console = project(tmp_path)
+    raw = tmp_path / 'asm/nonmatchings/unit/dropped.s'
+    lines = raw.read_text().splitlines()
+    # Replace the second .word (offset 0x24) with .byte/.short lines, leaving a 4-byte gap in .word rows.
+    replaced = []
+    for line in lines:
+        if line.startswith('/* 24 '):
+            replaced.append('/* 24 80001024 */ .byte 0x70')
+            replaced.append('/* 25 80001025 */ .byte 0x00')
+            replaced.append('/* 26 80001026 */ .short 0x003F')
+        else:
+            replaced.append(line)
+    raw.write_text('\n'.join(replaced) + '\n')
+    assert mixed_code.refine(path, tmp_path, 'rom.bin', console, log=lambda _: None)
+    cuts = [part[0] for part in yaml.safe_load(path.read_text())['segments'][0]['subsegments']]
+    assert 0x40 in cuts and 0x58 in cuts
+
+
+def test_mixed_code_resplit_waits_for_finder_metadata(tmp_path, monkeypatch):
+    import errno
+
+    from decompnet.rom import generated_cleanup, split
+
+    config = tmp_path / 'game.yaml'
+    config.write_text('segments: []\n')
+    folder = tmp_path / 'asm'
+    folder.mkdir()
+    monkeypatch.setattr(mixed_code, 'refine', lambda *a, **k: True)
+    monkeypatch.setattr(mixed_code, '_detected_functions', lambda *a: {})
+    monkeypatch.setattr(mixed_code, 'detected_entries', lambda *a: set())
+    remove = generated_cleanup.shutil.rmtree
+    attempts = []
+
+    def changing(path):
+        attempts.append(path)
+        if len(attempts) == 1:
+            (path / '.DS_Store').write_bytes(b'metadata')
+            raise OSError(errno.ENOTEMPTY, 'directory changed')
+        remove(path)
+
+    def splat(*args, **kwargs):
+        folder.mkdir()
+        monkeypatch.setattr(mixed_code, 'refine', lambda *a, **k: False)
+        return ''
+
+    monkeypatch.setattr(generated_cleanup.shutil, 'rmtree', changing)
+    monkeypatch.setattr(generated_cleanup.time, 'sleep', lambda _: None)
+    monkeypatch.setattr(split, '_splat', splat)
+    mixed_code.run(config, tmp_path, 'rom.bin', get('n64'), log=lambda *_: None)
+    assert len(attempts) == 2
+    assert folder.is_dir()

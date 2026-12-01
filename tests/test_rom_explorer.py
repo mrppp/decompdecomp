@@ -168,7 +168,7 @@ def test_later_scene_retains_prior_runtime_assets_and_bank_members():
 
     bank=dict(offset=8,size=8,kind='3d model',layout='runtime-packed-model',codec='yay0',
               meshes=[dict(name='Mesh 1',commands='aa',base=0,vertices=3,triangles=1)],vertices=3,triangles=1)
-    previous=dict(bank,meshes=[dict(name='Another name',commands='aa',base=0,vertices=3,triangles=1),
+    previous=dict(bank,truncated=True,meshes=[dict(name='Another name',commands='aa',base=0,vertices=3,triangles=1),
                                dict(name='Mesh 2',commands='bb',base=0,vertices=4,triangles=2)])
     texture=dict(offset=32,size=4,kind='image',layout='runtime-observed-texture')
     palette=dict(texture,palette_offset=100)
@@ -178,6 +178,7 @@ def test_later_scene_retains_prior_runtime_assets_and_bank_members():
     assert assets[2] == palette
     assert [m['commands'] for m in bank['meshes']] == ['aa','bb']
     assert (bank['vertices'],bank['triangles']) == (7,3)
+    assert bank['truncated'] is True
 
 
 def test_later_scene_does_not_keep_conflicting_runtime_sound_bases():
@@ -804,11 +805,12 @@ def test_region_can_preview_two_detected_assets_at_the_same_offset(tmp_path, mon
     digest = hashlib.sha256(image).hexdigest()
     settings = dict(source='rom', format='auto', offset=0)
     model = dict(kind='3d model', media='model', offset=0, preview_settings=settings)
-    texture = dict(kind='image', media='image', offset=0, preview_settings=settings)
-    row = dict(start=0, detected_asset=model, evidence=[model, texture])
+    texture = dict(kind='image', media='image', layout='captured', offset=0, preview_settings=settings)
+    second = dict(kind='image', media='image', layout='archive', offset=0, preview_settings=settings)
+    row = dict(start=0, detected_asset=model, evidence=[model, texture, second])
     report = dict(size=len(image), regions=[row])
     console = SimpleNamespace(asset_scene=lambda *_: None,
-                              asset_preview=lambda _, asset, selection: dict(media=asset['media']))
+                              asset_preview=lambda _, asset, selection: dict(media=asset['media'], layout=asset.get('layout')))
     net = SimpleNamespace(console=lambda _: console)
     monkeypatch.setattr(rom_explorer, '_current', lambda *_: ({}, dict(report=report), row))
     monkeypatch.setattr(rom_explorer, '_source', lambda *_: dict(path=path))
@@ -816,8 +818,14 @@ def test_region_can_preview_two_detected_assets_at_the_same_offset(tmp_path, mon
 
     request = dict(region='0-40', image_hash=digest)
     assert rom_explorer.asset_preview(net, 'game', request)['media'] == 'model'
-    assert rom_explorer.asset_preview(net, 'game', request | dict(asset_view='image'))['media'] == 'image'
+    assert rom_explorer.asset_preview(net, 'game', request | dict(asset_view='image'))['layout'] == 'captured'
+    assert rom_explorer.asset_preview(net, 'game', request | dict(asset_view='image:archive'))['layout'] == 'archive'
+    with pytest.raises(NetworkError, match='no detected asset'):
+        rom_explorer.asset_preview(net, 'game', request | dict(asset_view='image:missing'))
+    with pytest.raises(NetworkError, match='Choose a texture or model'):
+        rom_explorer.asset_preview(net, 'game', request | dict(asset_view='image:'))
     row['evidence'].remove(texture)
+    row['evidence'].remove(second)
     with pytest.raises(NetworkError, match='no detected asset'):
         rom_explorer.asset_preview(net, 'game', request | dict(asset_view='image'))
 
@@ -943,3 +951,20 @@ def test_later_scene_validates_optional_controller_pak():
     assert not rom_explorer.scene_request({'vis': 60, 'inputs': '1:A'}).get('controller_pak', False)
     with pytest.raises(NetworkError):
         rom_explorer.scene_request({'vis': 60, 'inputs': '1:A', 'controller_pak': 'yes'})
+
+
+def test_rescan_retains_stronger_capture_and_combines_texture_choices():
+    from decompnet.app.rom_scan_worker import _retain_assets
+
+    inferred = dict(offset=8, size=16, kind='image', layout='runtime-indexed-sprite-stream',
+                    palette='aa', confidence='inferred', reason='inferred', truncated=True,
+                    textures=[dict(preview_settings={'offset': 1})], texture_count=1)
+    captured = dict(inferred, confidence='validated', reason='captured', truncated=False,
+                    textures=[dict(preview_settings={'offset': 2})])
+    assets = [inferred]
+    _retain_assets(assets, [captured])
+    assert len(assets) == 1
+    assert assets[0]['confidence'] == 'validated' and assets[0]['reason'] == 'captured'
+    assert {x['preview_settings']['offset'] for x in assets[0]['textures']} == {1, 2}
+    assert assets[0]['texture_count'] == 2
+    assert assets[0]['truncated'] is True

@@ -5,11 +5,22 @@ from pathlib import Path
 
 from . import emulator, loaded_code
 
-VIS = (1200, 2400, 4000, 5000)
+# A short-lived title or gameplay screen can appear between the wider captures.
+VIS = (1200, 1500, 2400, 4000, 5000)
+
+
+def _prefer_captured(previous, candidate):
+    """A later inferred view must not erase a capture of the same asset."""
+    if previous and previous.get('confidence') == 'validated' and candidate.get('confidence') == 'inferred':
+        return previous
+    return candidate
 
 
 def observe(image, rom, expected_sha1, *, log=lambda _: None, progress=lambda _: None, status=None, context=None):
     """Return assets backed by captured RAM and unique bytes in the analysis image."""
+    def capture(*args, **kwargs):
+        return emulator.run_observation(*args, log=log, **kwargs)
+
     from decompassets.n64 import (
         runtime_audio,
         runtime_lz30_models,
@@ -19,6 +30,7 @@ def observe(image, rom, expected_sha1, *, log=lambda _: None, progress=lambda _:
         runtime_repeated_models,
         runtime_ring12_indexed,
         runtime_ring12_local_models,
+        runtime_rnc_music,
         runtime_rnc_tiled,
         runtime_textures,
     )
@@ -67,7 +79,7 @@ def observe(image, rom, expected_sha1, *, log=lambda _: None, progress=lambda _:
                 log('Observing title and gameplay textures with scripted input.')
                 for path in dumps.values():
                     path.unlink(missing_ok=True)
-                run = emulator.run(rom, VIS[-1], inputs=loaded_code.inputs(VIS[-1]), dumps=dumps,
+                run = capture(rom, VIS[-1], inputs=loaded_code.inputs(VIS[-1]), dumps=dumps,
                                    timeout=120, expansion_pak=expansion)
                 snapshots = [path.read_bytes() for path in dumps.values() if path.is_file()]
                 direct += runtime_textures.regions(image, snapshots)
@@ -83,7 +95,7 @@ def observe(image, rom, expected_sha1, *, log=lambda _: None, progress=lambda _:
                     path.unlink(missing_ok=True)
                 inputs = '400:DOWN,408:,430:A,438:,' + ','.join(
                     f'{vi}:START,{vi+8}:,{vi+60}:A,{vi+68}:' for vi in range(600, VIS[-1], 120))
-                run = emulator.run(rom, VIS[-1], inputs=inputs, dumps=dumps,
+                run = capture(rom, VIS[-1], inputs=inputs, dumps=dumps,
                                    timeout=120, expansion_pak=expansion)
                 snapshots = [path.read_bytes() for path in dumps.values() if path.is_file()]
                 direct += runtime_textures.regions(image, snapshots)
@@ -100,7 +112,7 @@ def observe(image, rom, expected_sha1, *, log=lambda _: None, progress=lambda _:
                     for inputs in ('', loaded_code.inputs(VIS[-1])):
                         for path in dumps.values():
                             path.unlink(missing_ok=True)
-                        expanded = emulator.run(rom, VIS[-1], inputs=inputs, dumps=dumps,
+                        expanded = capture(rom, VIS[-1], inputs=inputs, dumps=dumps,
                                                 timeout=120, expansion_pak=True)
                         snapshots = [path.read_bytes() for path in dumps.values() if path.is_file()]
                         direct += runtime_textures.regions(image, snapshots)
@@ -122,25 +134,35 @@ def observe(image, rom, expected_sha1, *, log=lambda _: None, progress=lambda _:
                 inputs = '120:B,128:,240:B,248:,360:B,368:,' + ','.join(
                     f'{vi}:START,{vi+8}:,{vi+60}:A,{vi+68}:' for vi in range(600, VIS[-1], 120))
                 pak_inputs = inputs
-                run = emulator.run(rom, VIS[-1], inputs=inputs, dumps=dumps,
+                run = capture(rom, VIS[-1], inputs=inputs, dumps=dumps,
                                    timeout=120, expansion_pak=expansion)
                 snapshots = [path.read_bytes() for path in dumps.values() if path.is_file()]
                 direct += runtime_textures.regions(image, snapshots)
                 packed += runtime_packed_graphics.regions(image, snapshots, progress=progress)
                 sounds += runtime_audio.regions(image, snapshots) + (runtime_ptr_audio.regions(image, snapshots) if raw_samples else [])
+            scene_captures = []
+            scene_frames = []
             if scene:
                 log('Observing the requested later scene with the controller script.')
                 progress(dict(phase='Observing the requested scene',done=0,total=1))
                 end = scene['vis']
                 late = {vi:Path(folder)/f'scene-{vi}.ram' for vi in (end//2,3*end//4,end)}
+                # The last VI may stop the emulator before another task is submitted.
+                task_dumps = {vi:Path(folder)/f'scene-task-{vi}.ram' for vi in (end//2,3*end//4,9*end//10,end-max(1,end//100))}
                 try:
-                    extra = emulator.run(rom,end,inputs=scene['inputs'],dumps=late,timeout=180,expansion_pak=expansion,
+                    extra = capture(rom,end,inputs=scene['inputs'],dumps=late,vi_frame_dumps=task_dumps,timeout=180,expansion_pak=expansion,
                                          controller_pak=scene.get('controller_pak', False))
                 except emulator.EmulatorError as error:
                     raise NetworkError(f'The later-scene observation failed: {error}. Try the controller sequence again.') from error
                 captures = [path.read_bytes() for path in late.values() if path.is_file()]
                 if extra.timed_out or len(captures) != len(late):
                     raise NetworkError('The later-scene observation did not finish. Try a shorter duration or sequence.')
+                scene_captures = captures
+                scene_frames = [(path.read_bytes(), Path(str(path)+'.task').read_bytes())
+                                for path in task_dumps.values()
+                                if path.is_file() and Path(str(path)+'.task').is_file()]
+                if not scene_frames:
+                    log('No submitted graphics tasks were captured in the requested scene.')
                 snapshots += captures
                 direct += runtime_textures.regions(image,captures)
                 packed += runtime_packed_graphics.regions(image,captures,progress=progress)
@@ -161,7 +183,7 @@ def observe(image, rom, expected_sha1, *, log=lambda _: None, progress=lambda _:
                                   '3000:START,3008:,5000:A,5008:,5200:START,5208:,7000:A,7008:,'
                                   '8500:A,8508:,10000:START,10008:,15500:A,15508:')
                         try:
-                            extended = emulator.run(rom, 16000, inputs=inputs, dumps=late,
+                            extended = capture(rom, 16000, inputs=inputs, dumps=late,
                                                     timeout=120, expansion_pak=expansion)
                             captures = [path.read_bytes() for path in late.values() if path.is_file()]
                             sprites = runtime_rle_sprites.regions(image, captures, context, check=check)
@@ -184,7 +206,7 @@ def observe(image, rom, expected_sha1, *, log=lambda _: None, progress=lambda _:
                     inputs = ('600:START,608:,1200:START,1208:,1800:START,1808:,2400:START,2408:,'
                               '3000:A,3008:,4500:A,4508:,6000:START,6008:')
                     try:
-                        extended = emulator.run(rom, 8000, inputs=inputs, dumps=late,
+                        extended = capture(rom, 8000, inputs=inputs, dumps=late,
                                                 timeout=120, expansion_pak=expansion)
                         captures = [path.read_bytes() for path in late.values() if path.is_file()]
                         models += runtime_burp_models.regions(image, captures, check=check)
@@ -225,7 +247,7 @@ def observe(image, rom, expected_sha1, *, log=lambda _: None, progress=lambda _:
                     inputs = ('600:START,608:,1200:START,1208:,1800:START,1808:,2400:START,2408:,'
                               '3000:A,3008:,4500:A,4508:,6000:START,6008:')
                     try:
-                        extended = emulator.run(rom, 8000, inputs=inputs, dumps=late,
+                        extended = capture(rom, 8000, inputs=inputs, dumps=late,
                                                 timeout=120, expansion_pak=expansion)
                         captures = [path.read_bytes() for path in late.values() if path.is_file()]
                         indexed_images = indexed_bitstream_images.regions(image, captures, check=check)
@@ -238,17 +260,44 @@ def observe(image, rom, expected_sha1, *, log=lambda _: None, progress=lambda _:
             # The submitted task, not an arbitrary later retrace, supplies the
             # palette: the game may reuse its memory before the next snapshot.
             from decompassets.n64 import (
+                indexed_lzw_models,
                 runtime_deflate_ci8,
+                runtime_dictionary_sprites,
                 runtime_generated_lz_models,
                 runtime_lsb_lz,
+                runtime_lzw_model_evidence,
                 runtime_lzw_textures,
                 runtime_variable_lz,
                 runtime_variable_lz_models,
             )
+
+            model_assets = [asset for asset in (context or {}).get('paired_assets', ())
+                            if asset.get('layout') == indexed_lzw_models.LAYOUT]
+            model_evidence = {}
+            def observe_models(pairs):
+                if not model_assets or not pairs:
+                    return
+                for asset in runtime_lzw_model_evidence.corroborate(image, pairs, model_assets, check=check):
+                    key = asset['offset'], asset['size'], asset['digest']
+                    previous = model_evidence.get(key)
+                    if previous is None:
+                        model_evidence[key] = asset
+                        continue
+                    choices = {item['mesh']: item for item in previous['runtime_evidence']}
+                    for item in asset['runtime_evidence']:
+                        old = choices.get(item['mesh'])
+                        if old is None or item['observed_quads'] > old['observed_quads']:
+                            choices[item['mesh']] = item
+                    previous['runtime_evidence'] = list(choices.values())
+
             frame_assets = []
-            recognizers = [module for module in (runtime_lzw_textures, runtime_deflate_ci8, runtime_lsb_lz, runtime_variable_lz, runtime_variable_lz_models, runtime_generated_lz_models)
+            recognizers = [module for module in (runtime_lzw_textures, runtime_deflate_ci8, runtime_dictionary_sprites, runtime_lsb_lz, runtime_variable_lz, runtime_variable_lz_models, runtime_generated_lz_models)
                            if module.has_resources(image, check)]
-            if recognizers and not run.timed_out:
+            observe_models(scene_frames)
+            if recognizers and scene_frames:
+                for module in recognizers:
+                    frame_assets += module.regions(image, scene_frames, check=check)
+            if (recognizers or model_assets) and not run.timed_out:
                 log('Checking submitted graphics frames for compressed textures and models.')
                 for inputs in ('', loaded_code.inputs(VIS[-1]), *([pak_inputs] if pak_inputs else [])):
                     frames = {n: Path(folder)/f'lzw-{n}.ram' for n in (500, 1000, 1400, 1800, 2200)}
@@ -256,11 +305,12 @@ def observe(image, rom, expected_sha1, *, log=lambda _: None, progress=lambda _:
                         path.unlink(missing_ok=True)
                         Path(str(path)+'.task').unlink(missing_ok=True)
                     try:
-                        captured = emulator.run(rom, VIS[-1], inputs=inputs, frame_dumps=frames,
+                        captured = capture(rom, VIS[-1], inputs=inputs, frame_dumps=frames,
                                                 timeout=120, expansion_pak=expansion)
                         pairs = [(path.read_bytes(), Path(str(path)+'.task').read_bytes())
                                  for path in captured.frame_dumps.values()
                                  if path.is_file() and Path(str(path)+'.task').is_file()]
+                        observe_models(pairs)
                         for module in recognizers:
                             frame_assets += module.regions(image, pairs, check=check)
                         if captured.timed_out:
@@ -271,8 +321,23 @@ def observe(image, rom, expected_sha1, *, log=lambda _: None, progress=lambda _:
                         expansion_failed = True
                         log(f'Frame observation skipped: {error}')
                         break
+            # Local and view-space interpretations can be discovered in
+            # different captures. Keep both selectable in the same resource.
+            # Task matrices and CI8 draws can link model and image members
+            # only when their complete captured bytes match the decoded files.
+            from decompassets.n64 import runtime_paired_ci8_view
+
+            paired_views = runtime_paired_ci8_view.regions(
+                image, list(dict.fromkeys([*reversed(scene_captures), *snapshots])),
+                (context or {}).get('paired_assets', ()),
+                check=getattr(log, 'check_cancel', lambda: None), progress=progress)
+            captured_assets = packed + frame_assets + paired_views
+            local = [a for a in captured_assets if a.get('layout') == 'runtime-rnc-f3dlx-model']
+            views = [a for a in captured_assets if a.get('layout') == 'runtime-rnc-f3dlx-view']
+            others = [a for a in captured_assets if a.get('layout') not in ('runtime-rnc-f3dlx-model', 'runtime-rnc-f3dlx-view')]
+            captured_assets = others + runtime_packed_graphics._merge_f3dlx_models(local, views)
             merged = {}
-            for asset in packed + frame_assets:
+            for asset in captured_assets:
                 key = asset['offset'], asset.get('layout')
                 if key in merged and asset.get('textures'):
                     previous = merged[key]['textures']
@@ -286,15 +351,24 @@ def observe(image, rom, expected_sha1, *, log=lambda _: None, progress=lambda _:
                             known.add(marker)
                     if 'texture_count' in merged[key]:
                         merged[key]['texture_count'] = len(previous)
-                elif key in merged and asset.get('layout') in ('runtime-zip-model', 'runtime-erz-model', 'runtime-edl-model', 'runtime-deflate-model', 'runtime-chunked-model', 'runtime-zlib-model', 'runtime-packed-model', 'runtime-variable-lz-model', 'runtime-generated-lz-model', 'runtime-rnc-chunk-model', 'runtime-rnc-f3dlx-model'):
+                elif key in merged and asset.get('layout') in ('runtime-zip-model', 'runtime-erz-model', 'runtime-edl-model', 'runtime-deflate-model', 'runtime-chunked-model', 'runtime-zlib-model', 'runtime-packed-model', 'runtime-variable-lz-model', 'runtime-generated-lz-model', 'runtime-rnc-chunk-model', 'runtime-refpack-model', 'runtime-refpack-position-model', 'runtime-rnc-f3dlx-model', 'runtime-rnc-f3dlx-view'):
                     previous = merged[key]['meshes']
                     def identity(item, layout=asset['layout']):
                         if layout in ('runtime-zip-model', 'runtime-erz-model'):
                             return item['vertex_offset'], item['commands']
                         if layout == 'runtime-edl-model':
                             return tuple(item['source']), tuple(tuple(face) for face in item['faces'])
-                        if layout in ('runtime-generated-lz-model', 'runtime-rnc-chunk-model', 'runtime-rnc-f3dlx-model'):
+                        if layout in ('runtime-rnc-f3dlx-view', 'runtime-rnc-f3dlx-model'):
+                            return (item['data'], tuple(tuple(m) for m in item.get('matrices', ())),
+                                    tuple(item.get('color_flags', ())), tuple(tuple(f) for f in item['faces']),
+                                    tuple(tuple(s) if s is not None else None for s in item.get('uv_scales', ())),
+                                    tuple(tuple(sorted(m.items())) for m in item.get('materials', ())),
+                                    tuple(item.get('face_materials', ())))
+                        if layout in ('runtime-generated-lz-model', 'runtime-rnc-chunk-model', 'runtime-refpack-model', 'runtime-refpack-position-model'):
                             return item['data'], tuple(tuple(face) for face in item['faces'])
+                        if layout == 'runtime-f3dlx-packed-frames':
+                            return (item['data'], tuple(tuple(face) for face in item['faces']), tuple(item['frames']),
+                                    item['source_header'], item['source_size'], item['source_digest'])
                         if layout == 'runtime-chunked-model':
                             return item['vertex'], item.get('captured', (item['command'], item.get('command_size'))) 
                         if layout in ('runtime-zlib-model', 'runtime-packed-model', 'runtime-variable-lz-model'):
@@ -309,7 +383,7 @@ def observe(image, rom, expected_sha1, *, log=lambda _: None, progress=lambda _:
                     merged[key]['vertices'] = sum(item['vertices'] for item in previous)
                     merged[key]['triangles'] = sum(item['triangles'] for item in previous)
                 else:
-                    merged[key] = asset
+                    merged[key] = _prefer_captured(merged.get(key), asset)
             direct += runtime_ring12_indexed.regions(image, snapshots, check=getattr(log, 'check_cancel', lambda: None))
             direct += runtime_ring12_local_models.regions(image, snapshots, check=getattr(log, 'check_cancel', lambda: None))
             direct += runtime_repeated_models.regions(image, snapshots,
@@ -320,6 +394,8 @@ def observe(image, rom, expected_sha1, *, log=lambda _: None, progress=lambda _:
                 check=getattr(log, 'check_cancel', lambda: None), progress=progress)
             direct += runtime_lz30_models.regions(image, snapshots,
                 check=getattr(log, 'check_cancel', lambda: None), progress=progress)
+            music = runtime_rnc_music.regions(image, snapshots,
+                check=getattr(log, 'check_cancel', lambda: None), progress=progress) if raw_samples else []
             # The idle and scripted runs may see the same texture. Preserve
             # distinct captured palettes while avoiding duplicate map regions.
             unique = {}
@@ -328,7 +404,7 @@ def observe(image, rom, expected_sha1, *, log=lambda _: None, progress=lambda _:
                        asset.get('width'), asset.get('height'), asset.get('format'),
                        asset.get('palette_offset'), asset.get('palette_little_endian'), asset.get('palette'),
                        asset.get('palette_format'), asset.get('odd_row_swap'), asset.get('polygon_offset'))
-                unique[key] = asset
+                unique[key] = _prefer_captured(unique.get(key), asset)
             # A bank may appear in several runs. Conflicting observed bases are
             # ambiguous and must not be promoted to playable samples.
             bases = {}
@@ -337,13 +413,17 @@ def observe(image, rom, expected_sha1, *, log=lambda _: None, progress=lambda _:
                 bases.setdefault(key, set()).add(asset['table_offset'])
             audio = {(asset['bank_offset'], asset.get('layout'), asset['offset'], asset['size']): asset for asset in sounds
                      if len(bases[asset['bank_offset'], asset.get('layout')]) == 1}
-            assets = list(unique.values()) + list(merged.values()) + list(audio.values()) + sprites + list(model_banks.values()) + indexed_images
+            assets = list(unique.values()) + list(merged.values()) + list(audio.values()) + music + sprites + list(model_banks.values()) + indexed_images + list(model_evidence.values())
         if run.timed_out:
             log('Runtime observation timed out; any completed snapshots are still included.')
-        graphics = sum(a.get('kind') != 'audio' for a in assets)
-        log(f'Found {graphics} graphics regions backed by runtime commands and cartridge bytes.')
+        graphics = [a for a in assets if a.get('media') != 'audio' and a.get('kind') != 'audio']
+        inferred = sum(a.get('confidence') == 'inferred' for a in graphics)
+        log(f'Found {len(graphics)-inferred} graphics regions backed by runtime commands and cartridge bytes.'
+            + (f' Another {inferred} regions use inferred runtime-correlated data.' if inferred else ''))
         if audio:
             log(f'Found {len(audio)} audio regions backed by relocated runtime controls.')
+        if music:
+            log(f'Found {len(music)} music regions linked to captured audio events.')
         status['state'] = 'failed' if run.timed_out or expansion_failed else 'complete'
         progress(dict(phase='Observing runtime textures', done=1, total=1))
         return assets

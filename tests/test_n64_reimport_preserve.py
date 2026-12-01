@@ -64,6 +64,15 @@ def test_preserve_does_not_restore_a_proven_data_range_as_code(tmp_path, monkeyp
     assert reimport_preserve.preserve(None, None, result, image, [row], lambda *_: None) == 1
 
 
+def test_preserve_respects_raw_alignment_proof_in_the_same_mapping(tmp_path, monkeypatch):
+    result, image, row = fixture(tmp_path)
+    monkeypatch.setattr(runtime_staging, 'verify', lambda *args, **kwargs: True)
+    result.boundary_excluded = [(row['rom_offset'], row['vram'], row['size'])]
+    assert reimport_preserve.preserve(None, None, result, image, [row], lambda *_: None) == 0
+    result.boundary_excluded = [(row['rom_offset'], row['vram']+0x1000, row['size'])]
+    assert reimport_preserve.preserve(None, None, result, image, [row], lambda *_: None) == 1
+
+
 @pytest.mark.parametrize('case',['valid','outside_call','outside_inner','old_padding','entered_padding','pointer',
                                   'inner_pointer','changed','not_joined','live_tail'])
 def test_reimport_keeps_only_a_still_proven_join(case):
@@ -92,6 +101,35 @@ def test_reimport_keeps_only_a_still_proven_join(case):
     assert reimport_preserve._joined_bodies(result,bytes(image),old) == joined
     assert any(fn.name=='tail' for fn in result.functions) != joined
     assert result.retained_join_archives == ({'tail'} if joined else set())
+
+
+@pytest.mark.parametrize('case', ['valid', 'no_call', 'other_mapping', 'outside_tail', 'changed', 'unbalanced', 'overlap'])
+def test_reimport_keeps_a_proven_join_with_a_shared_return_delay_entry(case):
+    base = 0x80001000
+    frame = 0x27bdffe8
+    tail_words = [0xafbf0014, 0x8fbf0014, 0x03e00008, 0x27bd0018 if case != 'unbalanced' else 0]
+    tail_bytes = b''.join(word.to_bytes(4, 'big') for word in tail_words)
+    image = bytearray(bytes(0x100) + bytes.fromhex('03e00008') + frame.to_bytes(4, 'big') + tail_bytes + bytes(0x80))
+    prev = split.function_from_bytes('prev', bytes(image[0x100:0x108]), 0x100, base, 'code')
+    tail = split.function_from_bytes('tail', tail_bytes, 0x108, base+8, 'code')
+    target = base+8 if case == 'outside_tail' else base+4
+    call = 0 if case == 'no_call' else 0x0c000000 | ((target >> 2) & 0x3ffffff)
+    image[0x140:0x150] = call.to_bytes(4, 'big')+bytes(4)+bytes.fromhex('03e00008 00000000')
+    caller = split.function_from_bytes('caller', bytes(image[0x140:0x150]), 0x140,
+                                       base+0x40+(0x1000 if case == 'other_mapping' else 0), 'code')
+    old = [dict(name='head', rom_offset=0x104, vram=base+4, size=20,
+                target=bytes(image[0x104:0x118]) if case != 'changed' else bytes(20),
+                meta=json.dumps({'boundary_decision': {'action': 'join_previous'}})),
+           dict(name='tail', rom_offset=0x108, vram=base+8, size=16, target=tail_bytes, gone_mark=1,
+                meta=json.dumps({'boundary_absorbed_by': 'head'}))]
+    result = SimpleNamespace(functions=[prev, tail, caller], data=[])
+    if case == 'overlap':
+        result.functions.append(split.function_from_bytes('other', bytes(image[0x10c:0x114]), 0x10c, base+12, 'code'))
+    joined = reimport_preserve._joined_bodies(result, bytes(image), old)
+    assert joined == (case == 'valid')
+    if joined:
+        assert any(fn.name == 'head' and fn.rom == 0x104 and fn.size == 20 for fn in result.functions)
+        assert result.retained_join_archives == {'tail'}
 
 
 def test_reimport_refuses_to_discard_a_join_when_the_split_starts_early():

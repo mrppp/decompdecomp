@@ -28,6 +28,21 @@ _KNOWN = {
     'ed0fe7c9a2e8015bdf8262d35065f53c6fcea60f': {
         '4bee29095ef2f2997a0e010696463aaba82d3bb7c2f4ecd64cebede00dc2a16a': ('__udivmoddi4', 1596),
     },
+    # A second linked build matches all 399 instructions of the entry above:
+    # nine internal jumps have the same relative targets, and three pairs of
+    # instructions address a different copy of the identical 256-byte clz table.
+    'ab07cb04009dc3d986be1a3e6788610afa6148f9': {
+        '60dc6824fb66c1585b13f58d6368f935695e171b2d3e35bc0d4ae73eddea0266': ('__udivmoddi4', 1596),
+    },
+    # Two more linked builds match the same 399 instructions: only nine
+    # internal jump addresses and three pairs of clz-table addresses differ.
+    # Each referenced 256-byte table matches the known build byte for byte.
+    '70d08c55952d61fdb1e52a04836bd75b5bc2a428': {
+        'b5d6c40b2bf131801c76b7b79742c00e889d4a75d2421e4170b0f9347b1c4015': ('__udivmoddi4', 1596),
+    },
+    'd2fb7f03a895a0c2c61de58c63af9b2db2439c75': {
+        'e84a336c930ad662e6d7934775bf971486654b8051a1c107e9f0aaf5aa3e99a8': ('__udivmoddi4', 1596),
+    },
 }
 # The PI manager references the EPI DMA entry. The scheduler uses linked
 # addresses for queues and OS globals when saving and restoring context.

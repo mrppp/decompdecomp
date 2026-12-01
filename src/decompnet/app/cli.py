@@ -740,6 +740,85 @@ def repository_cmd(args) -> int:
         return 1
 
 
+def pull_cmd(args) -> int:
+    """Pull a project's save repository from its origin, as its Pull button does: the first request only checks what
+    would be pulled, and --yes confirms exactly that. The app saves local progress first, combines the saved matches
+    by their records, and stops for review when it can't; nothing is ever forced."""
+    import urllib.parse
+    running = _running_app()
+    if running is None:
+        print(f"{edition.NAME} isn't running for {home_dir()}: start it (`decomp`) first", file=sys.stderr)
+        return 1
+    try:
+        state = _ask(running, "/api/repository-setup?" + urllib.parse.urlencode({"slug": args.project}))
+        if not state.get("root"):
+            raise SystemExit(f"{args.project} has no save repository yet: set one up in its Settings first")
+        if not state.get("origin"):
+            raise SystemExit(f"{args.project}'s save repository has no origin to pull from: add one in its Settings")
+        body = {"slug": args.project, "folder": state["root"], "action": "pull"}
+        review = _repository_job(running, "/api/repository-push", body, "Pull").get("pull_review")
+        if not review:
+            return 0  # (its log said there is nothing to pull)
+        if not args.yes:
+            print(f"nothing was pulled: run `decomp pull {args.project} --yes` to "
+                  + ("merge" if review.get("merge") else "apply") + " these commits")
+            return 0
+        _repository_job(running, "/api/repository-push", {**body, "review": review["token"]}, "Pull")
+        return 0
+    except SystemExit as stop:
+        print(stop, file=sys.stderr)
+        return 1
+
+
+def sync_cmd(args) -> int:
+    """Add a project's verified matches to its rebuildable repository's build now (`decomp sync`): the build sync
+    automatic match commits run hourly, started by hand. The running app does it, asked as the window asks
+    (server.json's secret, as `decomp commit`): progress/ never blocks it and only a local commit is made. With
+    --push, the repository's push follows, which also publishes the ByteMatch report the sync left."""
+    running = _running_app()
+    if running is None:
+        print(f"{edition.NAME} isn't running for {home_dir()}: start it (`decomp`) first", file=sys.stderr)
+        return 1
+    try:
+        result = _repository_job(running, "/api/repository-sync",
+                                 {"slug": args.project, "folder": args.folder or "", "automatic": True}, "Sync")
+        accepted, skipped = result.get("accepted") or [], result.get("skipped") or []
+        commit = result.get("committed")
+        print(f"{len(accepted)} match(es) added to the build, {len(skipped)} skipped"
+              + (f"; committed {str(commit)[:12]}" if commit else "; nothing new to commit"))
+        if args.push:
+            pushed = _repository_job(running, "/api/repository-push",
+                                     {"slug": args.project, "folder": result.get("folder") or args.folder or ""}, "Push")
+            if (status := pushed.get("status") or {}).get("destination"):
+                print(f"pushed to {status['destination']}")
+        return 0
+    except SystemExit as stop:
+        print(stop, file=sys.stderr)
+        return 1
+
+
+def auto_commit_cmd(args) -> int:
+    """Turn a project's automatic match commits on (bound to a checkout) or off, as its checkbox does."""
+    running = _running_app()
+    if running is None:
+        print(f"{edition.NAME} isn't running for {home_dir()}: start it (`decomp`) first", file=sys.stderr)
+        return 1
+    try:
+        folder = str(Path(args.folder).expanduser().resolve()) if args.folder else ""
+        state = _ask(running, "/api/repository-auto-commit",
+                     {"slug": args.project, "enabled": not args.off, "folder": folder})
+        if not state.get("enabled"):
+            print(f"automatic match commits are off for {args.project}")
+        elif state.get("awaiting_checkout"):
+            print(f"automatic match commits are on for {args.project}, waiting for a checkout: pass --folder")
+        else:
+            print(f"automatic match commits are on for {args.project}: {state.get('pending', 0)} waiting to commit")
+        return 0
+    except SystemExit as stop:
+        print(stop, file=sys.stderr)
+        return 1
+
+
 def shortcut(args) -> int:
     from .launcher import install_launcher
 
@@ -782,6 +861,17 @@ def main(argv: list[str] | None = None) -> int:
     co.add_argument("--push", action="store_true", help="push to its origin after committing")
     pu = sub.add_parser("push", help="push a project's save repository to its origin (the running app does it)")
     pu.add_argument("project", help="the project's slug")
+    pl = sub.add_parser("pull", help="check what a project's save repository would pull from its origin (the running app does it)")
+    pl.add_argument("project", help="the project's slug")
+    pl.add_argument("--yes", action="store_true", help="pull it, merging it with local commits when there are any")
+    sy = sub.add_parser("sync", help="add a project's verified matches to its rebuildable repository's build now (the running app does it)")
+    sy.add_argument("project", help="the project's slug")
+    sy.add_argument("--folder", default="", help="the repository checkout (default: automatic commits', else the last sync's)")
+    sy.add_argument("--push", action="store_true", help="push the repository and its ByteMatch report afterwards")
+    ac = sub.add_parser("auto-commit", help="turn a project's automatic match commits on or off (the running app does it)")
+    ac.add_argument("project", help="the project's slug")
+    ac.add_argument("--folder", default="", help="the Git checkout to commit matches into")
+    ac.add_argument("--off", action="store_true", help="turn them off (matches still waiting to commit are cancelled)")
     up = sub.add_parser("update", help="install the newest decompdecomp (the running app restarts into it)")
     up.add_argument("--check", action="store_true", help="only say whether there is one")
     he = sub.add_parser("hosted-export", help="write a project as a small hosted file, for decomp-mcp-gateway hosted serve")
@@ -814,6 +904,7 @@ def main(argv: list[str] | None = None) -> int:
     limits.no_core_dumps()
     return {"setup": setup, "stop": stop, "shortcut": shortcut, "update": update_cmd, "import": import_cmd,
             "agents": agents_cmd, "commit": repository_cmd, "push": repository_cmd,
+            "pull": pull_cmd, "sync": sync_cmd, "auto-commit": auto_commit_cmd,
             "install-info": install_info, "hosted-export": hosted_export,
             "judge-worker": judge_worker, "hosted-link": hosted_link,
             "hosted-publish": hosted_publish}.get(args.cmd, run)(args)
